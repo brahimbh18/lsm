@@ -2,10 +2,9 @@ package compaction
 
 import (
 	"bytes"
+	"container/heap"
 	"errors"
-	"sort"
 
-	"lsm/internal/memtable"
 	"lsm/internal/storage/sstable"
 )
 
@@ -55,49 +54,92 @@ func SelectCompaction(level int, source, next []SSTableMeta) (selected, overlapp
 	return selected, overlapping
 }
 
-// MergeSSTables merges sorted table records and keeps only the newest version
-// of each key. Tombstones are retained; dropping them is only safe when the
-// destination is known to be the bottommost level.
-func MergeSSTables(tables ...[]memtable.Entry) []memtable.Entry {
-	byKey := make(map[string]memtable.Entry)
-	for _, entries := range tables {
-		for _, entry := range entries {
-			key := string(entry.Key)
-			current, ok := byKey[key]
-			if !ok || entry.Seq > current.Seq {
-				byKey[key] = entry
+// Merge streams the union of sorted inputs into w in key order. When several
+// inputs hold the same key, only the entry with the highest sequence is
+// written; tombstones are kept, because dropping them is only safe at the
+// bottommost level. Memory use is one block per input plus the writer's
+// block, independent of how large the inputs are.
+func Merge(w *sstable.Writer, inputs ...*sstable.Iterator) error {
+	queue := make(mergeQueue, 0, len(inputs))
+	for _, input := range inputs {
+		if input.Next() {
+			queue = append(queue, input)
+		} else if err := input.Err(); err != nil {
+			return err
+		}
+	}
+	heap.Init(&queue)
+	same := make([]*sstable.Iterator, 0, len(inputs))
+	for queue.Len() > 0 {
+		// The queue orders by key, then by descending sequence, so the head
+		// is the newest version of the smallest key.
+		newest := heap.Pop(&queue).(*sstable.Iterator)
+		if err := w.Add(newest.Entry()); err != nil {
+			return err
+		}
+		// Pop older versions of the same key before advancing anything: an
+		// iterator's entry is only valid until its next call to Next.
+		same = append(same[:0], newest)
+		for queue.Len() > 0 && bytes.Equal(queue[0].Entry().Key, newest.Entry().Key) {
+			same = append(same, heap.Pop(&queue).(*sstable.Iterator))
+		}
+		for _, input := range same {
+			if input.Next() {
+				heap.Push(&queue, input)
+			} else if err := input.Err(); err != nil {
+				return err
 			}
 		}
 	}
-	result := make([]memtable.Entry, 0, len(byKey))
-	for _, entry := range byKey {
-		result = append(result, entry)
-	}
-	sort.Slice(result, func(i, j int) bool {
-		return bytes.Compare(result[i].Key, result[j].Key) < 0
-	})
-	return result
+	return nil
 }
 
-// CompactSSTables decodes, merges, and rebuilds the supplied SSTables.
+// mergeQueue is a min-heap of iterators ordered by current key, with the
+// highest sequence first among equal keys.
+type mergeQueue []*sstable.Iterator
+
+func (q mergeQueue) Len() int { return len(q) }
+func (q mergeQueue) Less(i, j int) bool {
+	left, right := q[i].Entry(), q[j].Entry()
+	if comparison := bytes.Compare(left.Key, right.Key); comparison != 0 {
+		return comparison < 0
+	}
+	return left.Seq > right.Seq
+}
+func (q mergeQueue) Swap(i, j int) { q[i], q[j] = q[j], q[i] }
+func (q *mergeQueue) Push(x any)   { *q = append(*q, x.(*sstable.Iterator)) }
+func (q *mergeQueue) Pop() any {
+	old := *q
+	last := old[len(old)-1]
+	*q = old[:len(old)-1]
+	return last
+}
+
+// CompactSSTables merges in-memory SSTables into a new in-memory SSTable.
+// The engine streams files through Merge instead; this is for callers that
+// already hold tables in memory.
 func CompactSSTables(tables ...*sstable.SSTable) (*sstable.SSTable, error) {
-	decoded := make([][]memtable.Entry, 0, len(tables))
+	inputs := make([]*sstable.Iterator, 0, len(tables))
+	size := 0
 	for _, table := range tables {
 		if table == nil {
 			return nil, ErrNilSSTable
 		}
-		entries, err := sstable.DecodeSSTable(table.Data)
+		reader, err := sstable.NewReader(bytes.NewReader(table.Data), int64(len(table.Data)))
 		if err != nil {
 			return nil, err
 		}
-		decoded = append(decoded, entries)
+		inputs = append(inputs, reader.Iter())
+		size += len(table.Data)
 	}
-	merged := MergeSSTables(decoded...)
-	table := memtable.New(0)
-	for _, entry := range merged {
-		if err := table.PutEntry(entry); err != nil {
-			return nil, err
-		}
+	var buffer bytes.Buffer
+	buffer.Grow(size)
+	writer := sstable.NewWriter(&buffer)
+	if err := Merge(writer, inputs...); err != nil {
+		return nil, err
 	}
-	return sstable.NewBuilder().Build(table)
+	if _, err := writer.Finish(); err != nil {
+		return nil, err
+	}
+	return &sstable.SSTable{Data: buffer.Bytes()}, nil
 }

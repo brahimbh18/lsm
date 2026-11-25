@@ -163,8 +163,8 @@ func TestFlushFailureKeepsWAL(t *testing.T) {
 
 type failingStorage struct{}
 
-func (failingStorage) WriteWithInfo(*sstable.SSTable) (storage.WriteResult, error) {
-	return storage.WriteResult{}, errors.New("injected SSTable write failure")
+func (failingStorage) WriteTable(func(*sstable.Writer) error) (storage.WriteResult, sstable.Summary, error) {
+	return storage.WriteResult{}, sstable.Summary{}, errors.New("injected SSTable write failure")
 }
 
 type testingLogger struct{ t *testing.T }

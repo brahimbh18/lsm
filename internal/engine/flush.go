@@ -51,23 +51,25 @@ func (db *DB) startFlushWorker() {
 func (db *DB) flush(task *flushTask) error {
 	start := time.Now()
 	db.log(1, "[FLUSH] START memtable=%d wal=%s", task.state.id, task.state.wal.Path())
-	blocks := sstable.SplitBlocks(task.state.table.Entries())
-	builderStart := time.Now()
-	sstable, err := db.flushBuilder.Build(task.state.table)
-	if err != nil {
-		return err
-	}
-	builderDuration := time.Since(builderStart)
-	db.log(1, "[SSTABLE BUILDER] DONE level=L0 blocks=%d size=%d", len(blocks), len(sstable.Data))
+	// Stream the frozen memtable's entries in place (no copies) straight
+	// into the SSTable file; only one block is buffered at a time.
 	writeStart := time.Now()
-	result, err := db.flushStorage.WriteWithInfo(sstable)
+	result, summary, err := db.flushStorage.WriteTable(func(writer *sstable.Writer) error {
+		for entry := range task.state.table.All() {
+			if err := writer.Add(entry); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
 	if err != nil {
 		return err
 	}
 	writeDuration := time.Since(writeStart)
-	meta, err := tableMeta(result.ID, 0, sstable)
-	if err != nil {
-		return err
+	db.log(1, "[SSTABLE WRITER] DONE level=L0 blocks=%d size=%d", summary.Blocks, summary.Size)
+	meta := storage.TableMeta{
+		ID: result.ID, Level: 0, Size: summary.Size,
+		Smallest: summary.Smallest, Largest: summary.Largest,
 	}
 	db.manifestMu.Lock()
 	db.mu.RLock()
@@ -111,11 +113,11 @@ func (db *DB) flush(task *flushTask) error {
 	}
 	db.mu.Lock()
 	db.stats.SSTableBytes += result.Size
-	db.stats.TotalSSTableBlocks += len(blocks)
+	db.stats.TotalSSTableBlocks += summary.Blocks
 	db.stats.FlushDuration += time.Since(start)
 	db.mu.Unlock()
-	db.log(1, "[FLUSH] TIMING memtable=%d builder=%s storage=%s write=%s fsync=%s manifest=%s total=%s",
-		task.state.id, builderDuration, writeDuration, result.WriteTime, result.SyncTime,
+	db.log(1, "[FLUSH] TIMING memtable=%d storage=%s write=%s fsync=%s manifest=%s total=%s",
+		task.state.id, writeDuration, result.WriteTime, result.SyncTime,
 		manifestDuration, time.Since(start))
 	db.log(1, "[SSTABLE] WRITE level=L0 file=%s size=%d", result.Path, result.Size)
 	db.log(1, "[WAL] CLOSE+DELETE path=%s", task.state.wal.Path())

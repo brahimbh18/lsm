@@ -1,6 +1,7 @@
 package storage
 
 import (
+	"bufio"
 	"fmt"
 	"io"
 	"os"
@@ -41,48 +42,90 @@ func NewStorage(directory string) (*Storage, error) {
 	return &Storage{directory: directory, nextID: nextID}, nil
 }
 
+// writeBufferSize batches block writes into large file writes.
+const writeBufferSize = 256 * 1024
+
 func (s *Storage) Write(table *sstable.SSTable) error {
 	_, err := s.WriteWithInfo(table)
 	return err
 }
 
+// WriteWithInfo writes an SSTable that is already encoded in memory.
 func (s *Storage) WriteWithInfo(table *sstable.SSTable) (WriteResult, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	return s.writeFile(func(out io.Writer) (uint64, error) {
+		n, err := out.Write(table.Data)
+		if err == nil && n != len(table.Data) {
+			err = io.ErrShortWrite
+		}
+		return uint64(n), err
+	})
+}
 
-	path := s.tablePath(s.nextID)
+// WriteTable creates a new SSTable by streaming entries into it: fill adds
+// entries to the writer in key order. Only one block and the index are held
+// in memory, whatever the table size.
+func (s *Storage) WriteTable(fill func(*sstable.Writer) error) (WriteResult, sstable.Summary, error) {
+	var summary sstable.Summary
+	result, err := s.writeFile(func(out io.Writer) (uint64, error) {
+		writer := sstable.NewWriter(out)
+		if err := fill(writer); err != nil {
+			return 0, err
+		}
+		var err error
+		summary, err = writer.Finish()
+		return summary.Size, err
+	})
+	if err != nil {
+		return WriteResult{}, sstable.Summary{}, err
+	}
+	return result, summary, nil
+}
+
+// writeFile allocates an ID, creates its file, writes it through a buffer,
+// syncs, and closes it. The ID is taken before writing, so concurrent writers
+// (flush and compaction) do not wait for each other. On any error the partial
+// file is removed; its ID is not reused.
+func (s *Storage) writeFile(write func(io.Writer) (uint64, error)) (WriteResult, error) {
+	s.mu.Lock()
+	id := s.nextID
+	s.nextID++
+	s.mu.Unlock()
+
+	path := s.tablePath(id)
 	file, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0644)
 	if err != nil {
 		return WriteResult{}, err
 	}
+	fail := func(err error) (WriteResult, error) {
+		_ = file.Close()
+		_ = os.Remove(path)
+		return WriteResult{}, err
+	}
 
 	writeStart := time.Now()
-	written, err := file.Write(table.Data)
-	writeTime := time.Since(writeStart)
+	buffered := bufio.NewWriterSize(file, writeBufferSize)
+	size, err := write(buffered)
 	if err != nil {
-		_ = file.Close()
-		return WriteResult{}, err
+		return fail(err)
 	}
-	if written != len(table.Data) {
-		_ = file.Close()
-		return WriteResult{}, io.ErrShortWrite
+	if err := buffered.Flush(); err != nil {
+		return fail(err)
 	}
+	writeTime := time.Since(writeStart)
 	syncStart := time.Now()
 	if err := file.Sync(); err != nil {
-		_ = file.Close()
-		return WriteResult{}, err
+		return fail(err)
 	}
 	syncTime := time.Since(syncStart)
 	closeStart := time.Now()
 	if err := file.Close(); err != nil {
+		_ = os.Remove(path)
 		return WriteResult{}, err
 	}
 	closeTime := time.Since(closeStart)
 
-	id := s.nextID
-	s.nextID++
 	return WriteResult{
-		ID: id, Path: path, Size: int64(len(table.Data)),
+		ID: id, Path: path, Size: int64(size),
 		WriteTime: writeTime, SyncTime: syncTime, CloseTime: closeTime,
 	}, nil
 }

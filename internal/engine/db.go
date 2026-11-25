@@ -36,12 +36,11 @@ type flushTask struct {
 }
 
 type sstableStorage interface {
-	WriteWithInfo(*sstable.SSTable) (storage.WriteResult, error)
+	WriteTable(func(*sstable.Writer) error) (storage.WriteResult, sstable.Summary, error)
 }
 
 type compactableStorage interface {
 	sstableStorage
-	Read(uint64) (*sstable.SSTable, error)
 	OpenTable(uint64) (*storage.Table, error)
 	Delete(uint64) error
 }
@@ -73,7 +72,6 @@ type DB struct {
 	flushWorker      sync.WaitGroup
 	compactionQueue  chan struct{}
 	compactionWorker sync.WaitGroup
-	flushBuilder     *sstable.Builder
 	flushStorage     sstableStorage
 	flushDone        chan struct{}
 	flushErr         error

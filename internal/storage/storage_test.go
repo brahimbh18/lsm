@@ -2,11 +2,14 @@ package storage
 
 import (
 	"bytes"
+	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
 
 	"lsm/internal/fsutil"
+	"lsm/internal/memtable"
 	"lsm/internal/storage/sstable"
 )
 
@@ -87,5 +90,67 @@ func TestWriteManifestSyncsDirectoryAfterRename(t *testing.T) {
 	manifest, err := ReadManifest(directory)
 	if err != nil || manifest.MinLiveWALID != 3 {
 		t.Fatalf("ReadManifest() = %+v, %v", manifest, err)
+	}
+}
+
+func TestWriteTableStreamsSameBytesAsBuild(t *testing.T) {
+	table := memtable.New(0)
+	for index := range 1000 {
+		if err := table.Put(fmt.Appendf(nil, "key-%04d", index), bytes.Repeat([]byte{'v'}, 50)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	built, err := sstable.NewBuilder().Build(table)
+	if err != nil {
+		t.Fatal(err)
+	}
+	store, err := NewStorage(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	result, summary, err := store.WriteTable(func(writer *sstable.Writer) error {
+		for entry := range table.All() {
+			if err := writer.Add(entry); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	streamed, err := os.ReadFile(result.Path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(streamed, built.Data) {
+		t.Fatal("streamed table differs from Build output")
+	}
+	if summary.Entries != 1000 || summary.Size != uint64(len(built.Data)) || result.Size != int64(len(built.Data)) ||
+		string(summary.Smallest) != "key-0000" || string(summary.Largest) != "key-0999" {
+		t.Fatalf("summary = %+v, result = %+v", summary, result)
+	}
+}
+
+func TestWriteTableFailureRemovesFileAndKeepsAllocating(t *testing.T) {
+	directory := t.TempDir()
+	store, err := NewStorage(directory)
+	if err != nil {
+		t.Fatal(err)
+	}
+	injected := errors.New("injected fill failure")
+	if _, _, err := store.WriteTable(func(writer *sstable.Writer) error {
+		_ = writer.Add(memtable.Entry{Key: []byte("a"), Value: []byte("1")})
+		return injected
+	}); !errors.Is(err, injected) {
+		t.Fatalf("WriteTable() error = %v, want %v", err, injected)
+	}
+	if files, _ := filepath.Glob(filepath.Join(directory, "*.sst")); len(files) != 0 {
+		t.Fatalf("partial table left behind: %v", files)
+	}
+	// Before, a failed write left its file at the next ID and every later
+	// write failed with "file exists".
+	if _, _, err := store.WriteTable(func(*sstable.Writer) error { return nil }); err != nil {
+		t.Fatalf("WriteTable() after a failure error = %v", err)
 	}
 }

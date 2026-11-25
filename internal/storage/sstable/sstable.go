@@ -10,8 +10,6 @@
 // and ends with a version and a magic number that identify the file.
 package sstable
 
-import "lsm/internal/memtable"
-
 const (
 	// MaxBlockSize is the target size of a data block. A single record larger
 	// than this gets a block of its own.
@@ -26,19 +24,11 @@ const (
 	Magic uint64 = 0x4c534d5441424c45
 )
 
-type Block struct {
-	Records []memtable.Entry
-}
-
 // IndexEntry locates one block. Size excludes the block's CRC trailer.
 type IndexEntry struct {
 	Offset   uint64
 	Size     uint64
 	FirstKey []byte
-}
-
-type Index struct {
-	Entries []IndexEntry
 }
 
 type Footer struct {

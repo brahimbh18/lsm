@@ -3,7 +3,9 @@ package sstable
 import (
 	"bytes"
 	"encoding/binary"
+	"errors"
 	"hash/crc32"
+	"io"
 	"testing"
 
 	"lsm/internal/memtable"
@@ -96,9 +98,6 @@ func TestBuilderSplitsBlocks(t *testing.T) {
 	if err := largeTable.Put(largeEntry.Key, largeEntry.Value); err != nil {
 		t.Fatalf("large Put() error = %v", err)
 	}
-	if blocks := SplitBlocks(largeTable.Entries()); len(blocks) != 1 || len(blocks[0].Records) != 1 {
-		t.Fatal("oversized entry was split")
-	}
 	largeBuilt, err := NewBuilder().Build(largeTable)
 	if err != nil {
 		t.Fatalf("large Build() error = %v", err)
@@ -108,14 +107,25 @@ func TestBuilderSplitsBlocks(t *testing.T) {
 	}
 }
 
-func TestEncodeBlock(t *testing.T) {
-	block := Block{Records: []memtable.Entry{
-		{Key: []byte("a"), Value: []byte("one")},
-		{Key: []byte("b"), Value: []byte("two")},
-	}}
-	want := append(EncodeRecord(block.Records[0]), EncodeRecord(block.Records[1])...)
-	if got := EncodeBlock(block); !bytes.Equal(got, want) {
-		t.Fatalf("encoded block = %x, want %x", got, want)
+func TestWriterRejectsMisuse(t *testing.T) {
+	writer := NewWriter(io.Discard)
+	if err := writer.Add(memtable.Entry{Key: []byte("b")}); err != nil {
+		t.Fatal(err)
+	}
+	for _, key := range []string{"b", "a"} {
+		if err := writer.Add(memtable.Entry{Key: []byte(key)}); !errors.Is(err, ErrKeyOrder) {
+			t.Fatalf("Add(%q) after b error = %v, want %v", key, err, ErrKeyOrder)
+		}
+	}
+	if err := writer.Add(memtable.Entry{Key: []byte("c"), Value: []byte("x"), Tombstone: true}); !errors.Is(err, ErrMalformedRecord) {
+		t.Fatalf("tombstone with value error = %v, want %v", err, ErrMalformedRecord)
+	}
+	summary, err := writer.Finish()
+	if err != nil || summary.Entries != 1 || summary.Blocks != 1 || string(summary.Smallest) != "b" || string(summary.Largest) != "b" {
+		t.Fatalf("Finish() = %+v, %v", summary, err)
+	}
+	if err := writer.Add(memtable.Entry{Key: []byte("d")}); !errors.Is(err, ErrWriterFinished) {
+		t.Fatalf("Add after Finish error = %v, want %v", err, ErrWriterFinished)
 	}
 }
 
@@ -130,52 +140,59 @@ func TestDecodeRecordRejectsMalformedInput(t *testing.T) {
 }
 
 func TestBuilderSSTableLayout(t *testing.T) {
-	table := memtable.New(16 * 1024 * 1024)
-	_ = table.Put([]byte("a"), bytes.Repeat([]byte{'a'}, MaxBlockSize))
-	_ = table.Put([]byte("b"), bytes.Repeat([]byte{'b'}, MaxBlockSize))
-	blocks := SplitBlocks(table.Entries())
+	// Each record is just over half a block, so each gets its own block.
+	entries := []memtable.Entry{
+		{Key: []byte("a"), Value: bytes.Repeat([]byte{'a'}, MaxBlockSize/2+1), Seq: 1},
+		{Key: []byte("b"), Value: bytes.Repeat([]byte{'b'}, MaxBlockSize/2+1), Seq: 2},
+	}
+	table := memtable.New(0)
+	for _, entry := range entries {
+		if err := table.PutEntry(entry); err != nil {
+			t.Fatal(err)
+		}
+	}
 	built, err := NewBuilder().Build(table)
 	if err != nil {
 		t.Fatalf("Build() error = %v", err)
 	}
 	data := built.Data
+	crc := func(data []byte) uint32 { return crc32.Checksum(data, crc32.MakeTable(crc32.Castagnoli)) }
 
-	// Blocks, each followed by its CRC-32C.
+	// Blocks, each followed by its CRC-32C; build the expected index alongside.
 	offset := 0
-	wantIndex := Index{}
-	for blockIndex, block := range blocks {
-		encoded := EncodeBlock(block)
+	var wantIndex []byte
+	for blockIndex, entry := range entries {
+		encoded := EncodeRecord(entry)
 		if !bytes.Equal(data[offset:offset+len(encoded)], encoded) {
 			t.Fatalf("block %d bytes do not match", blockIndex)
 		}
-		trailer := binary.BigEndian.Uint32(data[offset+len(encoded):])
-		if trailer != crc32.Checksum(encoded, crc32.MakeTable(crc32.Castagnoli)) {
+		if trailer := binary.BigEndian.Uint32(data[offset+len(encoded):]); trailer != crc(encoded) {
 			t.Fatalf("block %d CRC = %08x", blockIndex, trailer)
 		}
-		wantIndex.Entries = append(wantIndex.Entries, IndexEntry{
-			Offset: uint64(offset), Size: uint64(len(encoded)), FirstKey: block.Records[0].Key,
-		})
+		wantIndex = binary.BigEndian.AppendUint64(wantIndex, uint64(offset))
+		wantIndex = binary.BigEndian.AppendUint64(wantIndex, uint64(len(encoded)))
+		wantIndex = binary.BigEndian.AppendUint32(wantIndex, uint32(len(entry.Key)))
+		wantIndex = append(wantIndex, entry.Key...)
 		offset += len(encoded) + BlockTrailerSize
 	}
 
 	// Index directly after the last block.
-	encodedIndex := EncodeIndex(wantIndex)
-	if !bytes.Equal(data[offset:offset+len(encodedIndex)], encodedIndex) {
+	if !bytes.Equal(data[offset:offset+len(wantIndex)], wantIndex) {
 		t.Fatal("index bytes do not match")
 	}
 
 	// Footer: index offset, index size, index CRC, version, magic.
 	footer := data[len(data)-FooterSize:]
-	if len(data) != offset+len(encodedIndex)+FooterSize {
-		t.Fatalf("table size = %d, want %d", len(data), offset+len(encodedIndex)+FooterSize)
+	if len(data) != offset+len(wantIndex)+FooterSize {
+		t.Fatalf("table size = %d, want %d", len(data), offset+len(wantIndex)+FooterSize)
 	}
 	if got := binary.BigEndian.Uint64(footer[0:8]); got != uint64(offset) {
 		t.Fatalf("footer index offset = %d, want %d", got, offset)
 	}
-	if got := binary.BigEndian.Uint64(footer[8:16]); got != uint64(len(encodedIndex)) {
-		t.Fatalf("footer index size = %d, want %d", got, len(encodedIndex))
+	if got := binary.BigEndian.Uint64(footer[8:16]); got != uint64(len(wantIndex)) {
+		t.Fatalf("footer index size = %d, want %d", got, len(wantIndex))
 	}
-	if got := binary.BigEndian.Uint32(footer[16:20]); got != crc32.Checksum(encodedIndex, crc32.MakeTable(crc32.Castagnoli)) {
+	if got := binary.BigEndian.Uint32(footer[16:20]); got != crc(wantIndex) {
 		t.Fatalf("footer index CRC = %08x", got)
 	}
 	if got := binary.BigEndian.Uint32(footer[20:24]); got != FormatVersion {

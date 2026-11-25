@@ -3,6 +3,7 @@ package memtable
 import (
 	"bytes"
 	"errors"
+	"iter"
 	"sort"
 	"sync"
 )
@@ -107,6 +108,30 @@ func (m *MemTable) Entries() []Entry {
 		}
 	}
 	return entries
+}
+
+// All yields the entries in key order without copying them. The yielded
+// slices share memory with the table, so callers must not modify or retain
+// them. It is meant for frozen tables, which never change. The read lock is
+// held for the whole loop, so the loop body must not write to the table.
+func (m *MemTable) All() iter.Seq[Entry] {
+	return func(yield func(Entry) bool) {
+		m.mu.RLock()
+		defer m.mu.RUnlock()
+		for _, entry := range m.entries {
+			if !yield(entry) {
+				return
+			}
+		}
+	}
+}
+
+// Len returns the number of entries.
+func (m *MemTable) Len() int {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+
+	return len(m.entries)
 }
 
 func (m *MemTable) Size() int {

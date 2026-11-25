@@ -678,7 +678,6 @@ func TestCompactionDoesNotBlockSnapshotReadsOrDeletePinnedInputs(t *testing.T) {
 
 type compactionReadGate struct {
 	inner             compactableStorage
-	readCalls         int32
 	openCalls         int32
 	compactionStarted chan struct{}
 	releaseCompaction chan struct{}
@@ -687,22 +686,19 @@ type compactionReadGate struct {
 	deleted           chan struct{}
 }
 
-func (g *compactionReadGate) WriteWithInfo(table *sstable.SSTable) (storage.WriteResult, error) {
-	return g.inner.WriteWithInfo(table)
+func (g *compactionReadGate) WriteTable(fill func(*sstable.Writer) error) (storage.WriteResult, sstable.Summary, error) {
+	return g.inner.WriteTable(fill)
 }
 
-// Read is used by compaction; the first call pauses until released.
-func (g *compactionReadGate) Read(id uint64) (*sstable.SSTable, error) {
-	if atomic.AddInt32(&g.readCalls, 1) == 1 {
+// OpenTable is used by compaction to open its input and then by Get. The
+// test starts compaction first; the first call pauses compaction and the
+// second pauses the reader, each until released.
+func (g *compactionReadGate) OpenTable(id uint64) (*storage.Table, error) {
+	switch atomic.AddInt32(&g.openCalls, 1) {
+	case 1:
 		close(g.compactionStarted)
 		<-g.releaseCompaction
-	}
-	return g.inner.Read(id)
-}
-
-// OpenTable is used by Get; the first call pauses until released.
-func (g *compactionReadGate) OpenTable(id uint64) (*storage.Table, error) {
-	if atomic.AddInt32(&g.openCalls, 1) == 1 {
+	case 2:
 		close(g.readerStarted)
 		<-g.releaseReader
 	}

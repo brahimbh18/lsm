@@ -57,7 +57,7 @@ func NewReader(source io.ReaderAt, size int64) (*Reader, error) {
 
 // Get returns the entry stored for key, including tombstones. It binary
 // searches the index for the only block that can hold key and reads just
-// that block.
+// that block. Only the matching record is copied.
 func (r *Reader) Get(key []byte) (memtable.Entry, bool, error) {
 	// The candidate is the last block whose first key is <= key.
 	blockIndex := sort.Search(len(r.index), func(i int) bool {
@@ -66,18 +66,19 @@ func (r *Reader) Get(key []byte) (memtable.Entry, bool, error) {
 	if blockIndex < 0 {
 		return memtable.Entry{}, false, nil
 	}
-	data, err := r.readBlock(blockIndex)
+	data, err := r.readBlock(blockIndex, nil)
 	if err != nil {
 		return memtable.Entry{}, false, err
 	}
 	for offset := 0; offset < len(data); {
-		entry, size, err := DecodeRecord(data[offset:])
+		entry, size, err := decodeRecordView(data[offset:])
 		if err != nil {
 			return memtable.Entry{}, false, err
 		}
 		switch comparison := bytes.Compare(entry.Key, key); {
 		case comparison == 0:
-			return entry, true, nil
+			entry, _, err := DecodeRecord(data[offset:])
+			return entry, err == nil, err
 		case comparison > 0:
 			return memtable.Entry{}, false, nil
 		}
@@ -86,25 +87,90 @@ func (r *Reader) Get(key []byte) (memtable.Entry, bool, error) {
 	return memtable.Entry{}, false, nil
 }
 
-// Entries reads, verifies, and decodes every block, returning all entries
-// in key order.
+// Iterator walks a table's entries in key order, reading and verifying one
+// block at a time into a reused buffer. The entry returned by Entry aliases
+// that buffer and is valid only until the next call to Next.
+type Iterator struct {
+	reader    *Reader
+	nextBlock int
+	buffer    []byte
+	block     []byte
+	offset    int
+	entry     memtable.Entry
+	lastKey   []byte
+	started   bool
+	err       error
+}
+
+// Iter returns an iterator positioned before the first entry.
+func (r *Reader) Iter() *Iterator {
+	return &Iterator{reader: r}
+}
+
+// Next advances to the next entry. It returns false at the end of the table
+// or on error; check Err afterwards.
+func (it *Iterator) Next() bool {
+	if it.err != nil {
+		return false
+	}
+	newBlock := false
+	for it.offset >= len(it.block) {
+		if it.nextBlock >= len(it.reader.index) {
+			return false
+		}
+		block, err := it.reader.readBlock(it.nextBlock, it.buffer)
+		if err != nil {
+			it.err = err
+			return false
+		}
+		it.buffer = block[:cap(block)]
+		it.block, it.offset, newBlock = block, 0, true
+		it.nextBlock++
+	}
+	entry, size, err := decodeRecordView(it.block[it.offset:])
+	if err != nil {
+		it.err = err
+		return false
+	}
+	if newBlock && !bytes.Equal(entry.Key, it.reader.index[it.nextBlock-1].FirstKey) {
+		it.err = ErrMalformedRecord
+		return false
+	}
+	if it.started && bytes.Compare(entry.Key, it.lastKey) <= 0 {
+		it.err = ErrMalformedRecord
+		return false
+	}
+	it.lastKey = append(it.lastKey[:0], entry.Key...)
+	it.started = true
+	it.entry = entry
+	it.offset += size
+	return true
+}
+
+// Entry returns the current entry. Its slices alias the iterator's buffer.
+func (it *Iterator) Entry() memtable.Entry {
+	return it.entry
+}
+
+// Err returns the first error the iterator hit.
+func (it *Iterator) Err() error {
+	return it.err
+}
+
+// Entries reads, verifies, and decodes every block, returning copies of all
+// entries in key order.
 func (r *Reader) Entries() ([]memtable.Entry, error) {
 	entries := make([]memtable.Entry, 0)
-	for blockIndex := range r.index {
-		data, err := r.readBlock(blockIndex)
-		if err != nil {
-			return nil, err
+	iterator := r.Iter()
+	for iterator.Next() {
+		entry := iterator.Entry()
+		entry.Key = bytes.Clone(entry.Key)
+		if !entry.Tombstone {
+			entry.Value = append([]byte{}, entry.Value...)
 		}
-		records, err := decodeBlock(data, r.index[blockIndex].FirstKey)
-		if err != nil {
-			return nil, err
-		}
-		if len(entries) > 0 && bytes.Compare(records[0].Key, entries[len(entries)-1].Key) <= 0 {
-			return nil, ErrMalformedRecord
-		}
-		entries = append(entries, records...)
+		entries = append(entries, entry)
 	}
-	return entries, nil
+	return entries, iterator.Err()
 }
 
 // KeyRange returns the smallest and largest keys. The smallest comes from
@@ -113,22 +179,25 @@ func (r *Reader) KeyRange() (smallest, largest []byte, err error) {
 	if len(r.index) == 0 {
 		return nil, nil, nil
 	}
-	last := len(r.index) - 1
-	data, err := r.readBlock(last)
-	if err != nil {
+	iterator := &Iterator{reader: r, nextBlock: len(r.index) - 1}
+	for iterator.Next() {
+		largest = append(largest[:0], iterator.Entry().Key...)
+	}
+	if err := iterator.Err(); err != nil {
 		return nil, nil, err
 	}
-	records, err := decodeBlock(data, r.index[last].FirstKey)
-	if err != nil {
-		return nil, nil, err
-	}
-	return bytes.Clone(r.index[0].FirstKey), records[len(records)-1].Key, nil
+	return bytes.Clone(r.index[0].FirstKey), largest, nil
 }
 
-// readBlock reads block i and verifies its CRC trailer.
-func (r *Reader) readBlock(i int) ([]byte, error) {
+// readBlock reads block i into buffer (reallocated if too small), verifies
+// its CRC trailer, and returns the block body.
+func (r *Reader) readBlock(i int, buffer []byte) ([]byte, error) {
 	entry := r.index[i]
-	data := make([]byte, entry.Size+BlockTrailerSize)
+	need := entry.Size + BlockTrailerSize
+	if uint64(cap(buffer)) < need {
+		buffer = make([]byte, need)
+	}
+	data := buffer[:need]
 	if err := readFull(r.source, data, int64(entry.Offset)); err != nil {
 		return nil, err
 	}
@@ -210,27 +279,6 @@ func decodeIndex(data []byte, dataEnd uint64) ([]IndexEntry, error) {
 		return nil, ErrMalformedRecord
 	}
 	return entries, nil
-}
-
-// decodeBlock decodes a verified block and checks that it is non-empty,
-// starts with the index's first key, and is strictly sorted.
-func decodeBlock(data []byte, firstKey []byte) ([]memtable.Entry, error) {
-	records := make([]memtable.Entry, 0)
-	for offset := 0; offset < len(data); {
-		entry, size, err := DecodeRecord(data[offset:])
-		if err != nil {
-			return nil, err
-		}
-		if len(records) > 0 && bytes.Compare(entry.Key, records[len(records)-1].Key) <= 0 {
-			return nil, ErrMalformedRecord
-		}
-		records = append(records, entry)
-		offset += size
-	}
-	if len(records) == 0 || !bytes.Equal(records[0].Key, firstKey) {
-		return nil, ErrMalformedRecord
-	}
-	return records, nil
 }
 
 // readFull reads len(buffer) bytes at offset; a short read means the file is

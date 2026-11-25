@@ -2,6 +2,10 @@ package compaction
 
 import (
 	"bytes"
+	"errors"
+	"fmt"
+	"math/rand"
+	"sort"
 	"testing"
 
 	"lsm/internal/memtable"
@@ -144,4 +148,76 @@ func buildTestTable(t *testing.T, entries []memtable.Entry) *sstable.SSTable {
 		t.Fatal(err)
 	}
 	return result
+}
+
+// TestMergeMatchesReference merges several overlapping random tables and
+// compares the result with a simple map-based reference: newest sequence
+// per key, tombstones kept, keys sorted.
+func TestMergeMatchesReference(t *testing.T) {
+	random := rand.New(rand.NewSource(7))
+	sequence := uint64(0)
+	reference := map[string]memtable.Entry{}
+	var inputs []*sstable.SSTable
+	for table := 0; table < 5; table++ {
+		entries := memtable.New(0)
+		for range 2000 {
+			sequence++
+			entry := memtable.Entry{
+				Key:   fmt.Appendf(nil, "key-%05d", random.Intn(3000)),
+				Value: bytes.Repeat([]byte{byte('a' + table)}, random.Intn(200)),
+				Seq:   sequence,
+			}
+			if random.Intn(10) == 0 {
+				entry.Value, entry.Tombstone = nil, true
+			}
+			if err := entries.PutEntry(entry); err != nil {
+				t.Fatal(err)
+			}
+		}
+		for entry := range entries.All() {
+			if current, ok := reference[string(entry.Key)]; !ok || entry.Seq > current.Seq {
+				reference[string(entry.Key)] = memtable.Entry{
+					Key: bytes.Clone(entry.Key), Value: bytes.Clone(entry.Value), Seq: entry.Seq, Tombstone: entry.Tombstone,
+				}
+			}
+		}
+		built, err := sstable.NewBuilder().Build(entries)
+		if err != nil {
+			t.Fatal(err)
+		}
+		inputs = append(inputs, built)
+	}
+
+	merged, err := CompactSSTables(inputs...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := sstable.DecodeSSTable(merged.Data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	keys := make([]string, 0, len(reference))
+	for key := range reference {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+	if len(got) != len(keys) {
+		t.Fatalf("merged %d entries, want %d", len(got), len(keys))
+	}
+	for index, key := range keys {
+		want := reference[key]
+		entry := got[index]
+		if string(entry.Key) != key || entry.Seq != want.Seq || entry.Tombstone != want.Tombstone || !bytes.Equal(entry.Value, want.Value) {
+			t.Fatalf("entry %d = %+v, want %+v", index, entry, want)
+		}
+	}
+}
+
+func TestMergeReportsCorruptInput(t *testing.T) {
+	good := buildTestTable(t, []memtable.Entry{{Key: []byte("a"), Value: []byte("1"), Seq: 1}})
+	bad := buildTestTable(t, []memtable.Entry{{Key: []byte("b"), Value: []byte("2"), Seq: 2}})
+	bad.Data[17] ^= 0xff // inside the only block; footer and index stay valid
+	if _, err := CompactSSTables(good, bad); !errors.Is(err, sstable.ErrChecksumMismatch) {
+		t.Fatalf("CompactSSTables() error = %v, want %v", err, sstable.ErrChecksumMismatch)
+	}
 }

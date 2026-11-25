@@ -72,7 +72,6 @@ func Open(options Options) (*DB, error) {
 	db := &DB{
 		flushQueue:      make(chan *flushTask, 1),
 		compactionQueue: make(chan struct{}, 1),
-		flushBuilder:    sstable.NewBuilder(),
 		flushDone:       make(chan struct{}, 1),
 		flushStorage:    nil,
 		nextMemtableID:  nextID,

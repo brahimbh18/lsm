@@ -109,26 +109,36 @@ func (db *DB) compactOneTriggeredLevel() (bool, error) {
 	if len(inputs) == 0 {
 		return false, nil
 	}
-	tablesToMerge := make([]*sstable.SSTable, 0, len(inputs))
+	// Stream a k-way merge of the inputs into the output file. Inputs are
+	// read one block at a time, so memory does not grow with their size.
+	opened := make([]*storage.Table, 0, len(inputs))
+	closeInputs := func() {
+		for _, table := range opened {
+			_ = table.Close()
+		}
+	}
 	for _, input := range inputs {
-		table, err := tableStore.Read(input.ID)
+		table, err := tableStore.OpenTable(input.ID)
 		if err != nil {
+			closeInputs()
 			return false, err
 		}
-		tablesToMerge = append(tablesToMerge, table)
+		opened = append(opened, table)
 	}
-	merged, err := compaction.CompactSSTables(tablesToMerge...)
+	result, summary, err := tableStore.WriteTable(func(writer *sstable.Writer) error {
+		iterators := make([]*sstable.Iterator, 0, len(opened))
+		for _, table := range opened {
+			iterators = append(iterators, table.Iter())
+		}
+		return compaction.Merge(writer, iterators...)
+	})
+	closeInputs()
 	if err != nil {
 		return false, err
 	}
-	result, err := tableStore.WriteWithInfo(merged)
-	if err != nil {
-		return false, err
-	}
-	mergedMeta, err := tableMeta(result.ID, level+1, merged)
-	if err != nil {
-		_ = tableStore.Delete(result.ID)
-		return false, err
+	mergedMeta := storage.TableMeta{
+		ID: result.ID, Level: level + 1, Size: summary.Size,
+		Smallest: summary.Smallest, Largest: summary.Largest,
 	}
 	inputIDs := make(map[uint64]struct{}, len(inputs))
 	for _, input := range inputs {
