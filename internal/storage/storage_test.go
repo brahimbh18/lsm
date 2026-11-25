@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"testing"
 
+	"lsm/internal/fsutil"
 	"lsm/internal/storage/sstable"
 )
 
@@ -61,5 +62,30 @@ func TestStorageContinuesSequenceAcrossOpen(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(directory, "000002.sst")); err != nil {
 		t.Fatalf("expected second SSTable file: %v", err)
+	}
+}
+
+func TestWriteManifestSyncsDirectoryAfterRename(t *testing.T) {
+	directory := t.TempDir()
+	var synced []string
+	syncDir = func(path string) error {
+		// The rename must already have happened when the directory is synced.
+		if _, err := os.Stat(filepath.Join(path, "MANIFEST")); err != nil {
+			t.Errorf("MANIFEST missing at directory sync: %v", err)
+		}
+		synced = append(synced, path)
+		return nil
+	}
+	t.Cleanup(func() { syncDir = fsutil.SyncDir })
+
+	if err := WriteManifest(directory, Manifest{MinLiveWALID: 3}); err != nil {
+		t.Fatalf("WriteManifest() error = %v", err)
+	}
+	if len(synced) != 1 || synced[0] != directory {
+		t.Fatalf("synced directories = %v, want [%s]", synced, directory)
+	}
+	manifest, err := ReadManifest(directory)
+	if err != nil || manifest.MinLiveWALID != 3 {
+		t.Fatalf("ReadManifest() = %+v, %v", manifest, err)
 	}
 }

@@ -11,6 +11,7 @@ import (
 	"sync"
 	"time"
 
+	"lsm/internal/fsutil"
 	"lsm/internal/memtable"
 	"lsm/internal/storage"
 	"lsm/internal/storage/compaction"
@@ -19,6 +20,13 @@ import (
 )
 
 var ErrClosed = errors.New("database is closed")
+
+// syncDir and writeManifest are replaced in tests to observe directory syncs
+// and inject manifest install failures.
+var (
+	syncDir       = fsutil.SyncDir
+	writeManifest = storage.WriteManifest
+)
 
 type memTableState struct {
 	id           uint64
@@ -126,6 +134,13 @@ func Open(options Options) (*DB, error) {
 	if err := os.MkdirAll(tablesDir, 0755); err != nil {
 		return nil, fmt.Errorf("create tables directory: %w", err)
 	}
+	// MkdirAll may have just created DataDir, wal/, and tables/. Sync the
+	// directories holding those entries so they survive power loss.
+	for _, directory := range []string{filepath.Dir(options.DataDir), options.DataDir} {
+		if err := syncDir(directory); err != nil {
+			return nil, fmt.Errorf("sync directory %s: %w", directory, err)
+		}
+	}
 	walIDs, err := walIDs(walDir)
 	if err != nil {
 		return nil, err
@@ -152,7 +167,12 @@ func Open(options Options) (*DB, error) {
 		compaction:      options.CompactionPolicy,
 		tableRefs:       make(map[uint64]int),
 	}
-	db.flushStorage, err = storage.NewStorage(tablesDir)
+	tableStore, err := storage.NewStorage(tablesDir)
+	if err != nil {
+		return nil, err
+	}
+	db.flushStorage = tableStore
+	manifestExists, err := storage.ManifestExists(tablesDir)
 	if err != nil {
 		return nil, err
 	}
@@ -160,21 +180,30 @@ func Open(options Options) (*DB, error) {
 	if err != nil {
 		return nil, err
 	}
-	if len(db.manifest.Tables) == 0 && len(sstIDs) > 0 {
+	if !manifestExists && len(sstIDs) > 0 {
+		// No MANIFEST means a crash during the very first flush, before its
+		// manifest install. Adopt every SSTable that decodes. An undecodable
+		// file is a partial write whose records are still in a WAL (the WAL
+		// boundary was never advanced), so it is skipped and then removed by
+		// removeUnlistedTables below.
 		for id := range sstIDs {
-			table, readErr := db.flushStorage.(*storage.Storage).Read(id)
+			table, readErr := tableStore.Read(id)
 			if readErr != nil {
 				return nil, readErr
 			}
 			meta, metaErr := tableMeta(id, 0, table)
 			if metaErr != nil {
-				return nil, metaErr
+				db.log(1, "[OPEN] SKIP undecodable unreferenced table=%06d error=%v", id, metaErr)
+				continue
 			}
 			db.manifest.Tables = append(db.manifest.Tables, meta)
 		}
-		if err := storage.WriteManifest(tablesDir, db.manifest); err != nil {
+		if err := writeManifest(tablesDir, db.manifest); err != nil {
 			return nil, err
 		}
+	}
+	if err := db.removeUnlistedTables(tableStore, sstIDs); err != nil {
+		return nil, err
 	}
 	db.flushCond = sync.NewCond(&db.mu)
 	db.rotationCond = sync.NewCond(&db.mu)
@@ -186,14 +215,16 @@ func Open(options Options) (*DB, error) {
 		nextID = db.manifest.MinLiveWALID + 1
 	}
 
-	for id := range sstIDs {
-		data, err := os.ReadFile(filepath.Join(tablesDir, fmt.Sprintf("%06d.sst", id)))
+	// Restore lastSequence from the manifest's tables; removeUnlistedTables
+	// has already deleted every other SSTable.
+	for _, meta := range db.manifest.Tables {
+		table, err := tableStore.Read(meta.ID)
 		if err != nil {
-			return nil, err
+			return nil, fmt.Errorf("read SSTable %06d listed in manifest: %w", meta.ID, err)
 		}
-		sequence, err := sstable.MaxSequence(data)
+		sequence, err := sstable.MaxSequence(table.Data)
 		if err != nil {
-			return nil, fmt.Errorf("read SSTable %d: %w", id, err)
+			return nil, fmt.Errorf("read SSTable %06d listed in manifest: %w", meta.ID, err)
 		}
 		if sequence > db.lastSequence {
 			db.lastSequence = sequence
@@ -207,10 +238,16 @@ func Open(options Options) (*DB, error) {
 	var activeWAL *wal.WAL
 	recoveredTable := memtable.New(options.MemTableMaxSize)
 	for _, id := range walIDs {
+		path := walPath(walDir, id)
 		if id < db.manifest.MinLiveWALID {
+			// The manifest boundary says this WAL's records are in installed
+			// SSTables; a crash after the install left the file behind.
+			if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
+				return nil, fmt.Errorf("remove flushed WAL %d: %w", id, err)
+			}
+			db.log(1, "[OPEN] REMOVE flushed wal=%s", path)
 			continue
 		}
-		path := walPath(walDir, id)
 		recovered, err := wal.Open(path)
 		if err != nil {
 			if activeWAL != nil {
@@ -270,11 +307,19 @@ func (db *DB) newState(id uint64, existing *wal.WAL) (*memTableState, error) {
 	current := existing
 	if current == nil {
 		var err error
-		current, err = wal.Open(walPath(filepath.Join(db.options.DataDir, "wal"), id))
+		walDir := filepath.Join(db.options.DataDir, "wal")
+		current, err = wal.Open(walPath(walDir, id))
 		if err != nil {
 			return nil, err
 		}
-
+		// Make the new WAL's directory entry durable before writes are
+		// acknowledged into it. Under SyncPolicyNever nothing is fsynced.
+		if db.options.SyncPolicy != SyncPolicyNever {
+			if err := syncDir(walDir); err != nil {
+				_ = current.Close()
+				return nil, err
+			}
+		}
 	}
 	return &memTableState{
 		id: id, walThroughID: id, walPaths: []string{current.Path()},
@@ -654,7 +699,7 @@ func (db *DB) flush(task *flushTask) error {
 	}
 	db.mu.RUnlock()
 	manifestStart := time.Now()
-	if err := storage.WriteManifest(db.tablesDir, manifest); err != nil {
+	if err := writeManifest(db.tablesDir, manifest); err != nil {
 		db.manifestMu.Unlock()
 		return err
 	}
@@ -827,9 +872,11 @@ func (db *DB) compactOneTriggeredLevel() (bool, error) {
 		}
 	}
 	updated.Tables = append(updated.Tables, mergedMeta)
-	if err := storage.WriteManifest(db.tablesDir, updated); err != nil {
+	if err := writeManifest(db.tablesDir, updated); err != nil {
 		db.manifestMu.Unlock()
-		_ = tableStore.Delete(result.ID)
+		// Keep the output: if the rename succeeded but the directory sync
+		// failed, the on-disk MANIFEST may already reference it. Open removes
+		// it later if it turns out to be unreferenced.
 		return false, err
 	}
 	db.mu.Lock()
@@ -858,6 +905,28 @@ func (db *DB) compactOneTriggeredLevel() (bool, error) {
 	db.log(1, "[COMPACTION] level=L%d inputs=%d input_bytes=%d output_bytes=%d output=%06d.sst duration=%s",
 		level, len(inputs), inputBytes, result.Size, result.ID, time.Since(start))
 	return true, nil
+}
+
+// removeUnlistedTables deletes SSTables that the manifest does not reference:
+// partial or uninstalled flush and compaction outputs, and compaction inputs
+// whose replacement was installed before a crash. It must run only during
+// Open, before the workers start, because a running flush legitimately has a
+// written but not yet listed table.
+func (db *DB) removeUnlistedTables(tableStore *storage.Storage, ids map[uint64]bool) error {
+	listed := make(map[uint64]bool, len(db.manifest.Tables))
+	for _, meta := range db.manifest.Tables {
+		listed[meta.ID] = true
+	}
+	for id := range ids {
+		if listed[id] {
+			continue
+		}
+		if err := tableStore.Delete(id); err != nil && !os.IsNotExist(err) {
+			return fmt.Errorf("remove unreferenced SSTable %06d: %w", id, err)
+		}
+		db.log(1, "[OPEN] REMOVE unreferenced table=%06d", id)
+	}
+	return nil
 }
 
 func tableMeta(id uint64, level int, table *sstable.SSTable) (storage.TableMeta, error) {

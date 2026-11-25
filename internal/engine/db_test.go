@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"lsm/internal/fsutil"
 	"lsm/internal/memtable"
 	"lsm/internal/storage"
 	"lsm/internal/storage/compaction"
@@ -986,4 +987,373 @@ func TestConcurrentPutDelete(t *testing.T) {
 		}(i)
 	}
 	wait.Wait()
+}
+
+func TestRecoveryAfterTornWALTailKeepsLaterWrites(t *testing.T) {
+	directory := t.TempDir()
+	db, err := Open(testOptions(directory))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Put([]byte("a"), []byte("1")); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Simulate a crash in the middle of appending a WAL record: a header
+	// promising a 1-byte key and 5-byte value, followed by only the key.
+	walFile, err := os.OpenFile(walPath(filepath.Join(directory, "wal"), 1), os.O_WRONLY|os.O_APPEND, 0644)
+	if err != nil {
+		t.Fatal(err)
+	}
+	torn := []byte{0, 0, 0, 1, 0, 0, 0, 5, 0, 0, 0, 0, 0, 0, 0, 2, 'b'}
+	if _, err := walFile.Write(torn); err != nil {
+		t.Fatal(err)
+	}
+	if err := walFile.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	db, err = Open(testOptions(directory))
+	if err != nil {
+		t.Fatalf("Open() after torn tail error = %v", err)
+	}
+	if err := db.Put([]byte("c"), []byte("3")); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	db, err = Open(testOptions(directory))
+	if err != nil {
+		t.Fatalf("Open() after write following torn tail error = %v", err)
+	}
+	defer db.Close()
+	for key, want := range map[string]string{"a": "1", "c": "3"} {
+		if value, ok := db.Get([]byte(key)); !ok || string(value) != want {
+			t.Fatalf("Get(%q) = %q, %v; want %q, true", key, value, ok, want)
+		}
+	}
+	if _, ok := db.Get([]byte("b")); ok {
+		t.Fatal("torn record b became visible")
+	}
+}
+
+func TestOpenRemovesUnreferencedSSTables(t *testing.T) {
+	directory := t.TempDir()
+	tablesDir := filepath.Join(directory, "tables")
+	db, err := Open(testOptions(directory))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for index := 0; index < 5; index++ {
+		if err := db.Put([]byte(fmt.Sprintf("key-%d", index)), []byte("value")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := db.WaitForFlushes(); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	listed, err := storage.ReadManifest(tablesDir)
+	if err != nil || len(listed.Tables) == 0 {
+		t.Fatalf("manifest = %+v, error = %v", listed, err)
+	}
+
+	// A crash while writing a flush or compaction output leaves a partial
+	// SSTable that the manifest never references.
+	partial := filepath.Join(tablesDir, "999998.sst")
+	if err := os.WriteFile(partial, []byte("torn"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	// A crash after a compaction install but before input deletion leaves a
+	// complete, decodable, but replaced table. It holds an older version.
+	replaced := memtable.New(0)
+	if err := replaced.PutEntry(memtable.Entry{Key: []byte("key-0"), Value: []byte("stale"), Seq: 0}); err != nil {
+		t.Fatal(err)
+	}
+	replacedTable, err := sstable.NewBuilder().Build(replaced)
+	if err != nil {
+		t.Fatal(err)
+	}
+	complete := filepath.Join(tablesDir, "999999.sst")
+	if err := os.WriteFile(complete, replacedTable.Data, 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	db, err = Open(testOptions(directory))
+	if err != nil {
+		t.Fatalf("Open() with unreferenced SSTables error = %v", err)
+	}
+	defer db.Close()
+	for index := 0; index < 5; index++ {
+		if value, ok := db.Get([]byte(fmt.Sprintf("key-%d", index))); !ok || string(value) != "value" {
+			t.Fatalf("Get(key-%d) = %q, %v", index, value, ok)
+		}
+	}
+	for _, path := range []string{partial, complete} {
+		if _, err := os.Stat(path); !os.IsNotExist(err) {
+			t.Fatalf("unreferenced SSTable %s still exists (stat error %v)", path, err)
+		}
+	}
+	for _, meta := range listed.Tables {
+		if _, err := os.Stat(filepath.Join(tablesDir, fmt.Sprintf("%06d.sst", meta.ID))); err != nil {
+			t.Fatalf("listed SSTable %06d was removed: %v", meta.ID, err)
+		}
+	}
+}
+
+func TestOpenWithoutManifestSkipsPartialFirstFlush(t *testing.T) {
+	directory := t.TempDir()
+	db, err := Open(Options{DataDir: directory})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Put([]byte("key"), []byte("value")); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Crash during the first flush: the SSTable is partially written and no
+	// MANIFEST exists yet. The record is still in the WAL.
+	if err := os.WriteFile(filepath.Join(directory, "tables", "000001.sst"), []byte("torn"), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	db, err = Open(Options{DataDir: directory})
+	if err != nil {
+		t.Fatalf("Open() with partial first flush error = %v", err)
+	}
+	defer db.Close()
+	if value, ok := db.Get([]byte("key")); !ok || string(value) != "value" {
+		t.Fatalf("Get(key) = %q, %v; want value, true", value, ok)
+	}
+	manifest, err := storage.ReadManifest(filepath.Join(directory, "tables"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(manifest.Tables) != 0 {
+		t.Fatalf("manifest adopted partial table: %+v", manifest.Tables)
+	}
+	if _, err := os.Stat(filepath.Join(directory, "tables", "000001.sst")); !os.IsNotExist(err) {
+		t.Fatalf("partial first-flush SSTable still exists (stat error %v)", err)
+	}
+}
+
+func TestOpenFailsWhenManifestTableMissing(t *testing.T) {
+	directory := t.TempDir()
+	db, err := Open(testOptions(directory))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for index := 0; index < 5; index++ {
+		if err := db.Put([]byte(fmt.Sprintf("key-%d", index)), []byte("value")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := db.WaitForFlushes(); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	manifest, err := storage.ReadManifest(filepath.Join(directory, "tables"))
+	if err != nil || len(manifest.Tables) == 0 {
+		t.Fatalf("manifest = %+v, error = %v", manifest, err)
+	}
+	if err := os.Remove(filepath.Join(directory, "tables", fmt.Sprintf("%06d.sst", manifest.Tables[0].ID))); err != nil {
+		t.Fatal(err)
+	}
+
+	if db, err := Open(testOptions(directory)); err == nil {
+		_ = db.Close()
+		t.Fatal("Open() succeeded with a manifest-referenced SSTable missing")
+	}
+}
+
+func TestOpenRemovesWALsBelowManifestBoundary(t *testing.T) {
+	directory := t.TempDir()
+	walDir := filepath.Join(directory, "wal")
+	db, err := Open(testOptions(directory))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for index := 0; index < 5; index++ {
+		if err := db.Put([]byte(fmt.Sprintf("key-%d", index)), []byte("value")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := db.WaitForFlushes(); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	manifest, err := storage.ReadManifest(filepath.Join(directory, "tables"))
+	if err != nil || manifest.MinLiveWALID <= 1 {
+		t.Fatalf("manifest = %+v, error = %v; want a WAL boundary above 1", manifest, err)
+	}
+
+	// A crash after the manifest install but before WAL deletion leaves a
+	// flushed WAL behind. Give it a record that must never be replayed.
+	stalePath := walPath(walDir, 1)
+	stale, err := wal.Open(stalePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := stale.AppendEntry(memtable.Entry{Key: []byte("stale"), Value: []byte("x"), Seq: 1}); err != nil {
+		t.Fatal(err)
+	}
+	if err := stale.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	db, err = Open(testOptions(directory))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if _, err := os.Stat(stalePath); !os.IsNotExist(err) {
+		t.Fatalf("flushed WAL still exists (stat error %v)", err)
+	}
+	if _, ok := db.Get([]byte("stale")); ok {
+		t.Fatal("record from a WAL below the manifest boundary was replayed")
+	}
+	if value, ok := db.Get([]byte("key-0")); !ok || string(value) != "value" {
+		t.Fatalf("Get(key-0) = %q, %v", value, ok)
+	}
+}
+
+func TestNewWALSyncsWALDirectoryUnlessSyncNever(t *testing.T) {
+	for _, test := range []struct {
+		policy SyncPolicy
+		want   bool
+	}{
+		{policy: SyncPolicyAlways, want: true},
+		{policy: SyncPolicyEverysec, want: true},
+		{policy: SyncPolicyNever, want: false},
+	} {
+		t.Run(test.policy.String(), func(t *testing.T) {
+			directory := t.TempDir()
+			walDir := filepath.Join(directory, "wal")
+			var walDirSyncs atomic.Int32
+			syncDir = func(path string) error {
+				if path == walDir {
+					walDirSyncs.Add(1)
+				}
+				return fsutil.SyncDir(path)
+			}
+			t.Cleanup(func() { syncDir = fsutil.SyncDir })
+
+			db, err := Open(Options{DataDir: directory, MemTableMaxSize: 10, SyncPolicy: test.policy})
+			if err != nil {
+				t.Fatal(err)
+			}
+			// Open creates WAL 1; this write fills the memtable and rotates to WAL 2.
+			if err := db.Put([]byte("key"), []byte("0123456789")); err != nil {
+				t.Fatal(err)
+			}
+			if err := db.Close(); err != nil {
+				t.Fatal(err)
+			}
+			got := walDirSyncs.Load()
+			if test.want && got < 2 {
+				t.Fatalf("wal/ synced %d times, want at least 2 (open and rotation)", got)
+			}
+			if !test.want && got != 0 {
+				t.Fatalf("wal/ synced %d times under never, want 0", got)
+			}
+		})
+	}
+}
+
+func TestOpenSyncsCreatedDataDirectories(t *testing.T) {
+	parent := t.TempDir()
+	directory := filepath.Join(parent, "db")
+	synced := map[string]bool{}
+	syncDir = func(path string) error {
+		synced[path] = true
+		return fsutil.SyncDir(path)
+	}
+	t.Cleanup(func() { syncDir = fsutil.SyncDir })
+
+	db, err := Open(Options{DataDir: directory})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{parent, directory} {
+		if !synced[path] {
+			t.Fatalf("directory %s was not synced; synced = %v", path, synced)
+		}
+	}
+}
+
+func TestCompactionKeepsOutputWhenManifestInstallFails(t *testing.T) {
+	directory := t.TempDir()
+	tablesDir := filepath.Join(directory, "tables")
+	installErr := errors.New("injected manifest install failure")
+	writeManifest = func(dir string, manifest storage.Manifest) error {
+		for _, table := range manifest.Tables {
+			if table.Level > 0 {
+				// Model the worst case: the rename reached the disk, then the
+				// directory sync failed. The on-disk MANIFEST references the output.
+				if err := storage.WriteManifest(dir, manifest); err != nil {
+					return err
+				}
+				return installErr
+			}
+		}
+		return storage.WriteManifest(dir, manifest)
+	}
+	t.Cleanup(func() { writeManifest = storage.WriteManifest })
+
+	options := Options{
+		DataDir:         directory,
+		MemTableMaxSize: 1,
+		CompactionPolicy: compaction.CompactionPolicy{
+			L0TargetBytes:   1,
+			L0FileTrigger:   100,
+			LevelMultiplier: 100,
+		},
+	}
+	db, err := Open(options)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Put([]byte("key"), []byte("value")); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.WaitForFlushes(); !errors.Is(err, installErr) {
+		t.Fatalf("WaitForFlushes() error = %v, want %v", err, installErr)
+	}
+	_ = db.Close()
+
+	manifest, err := storage.ReadManifest(tablesDir)
+	if err != nil || len(manifest.Tables) != 1 || manifest.Tables[0].Level != 1 {
+		t.Fatalf("on-disk manifest = %+v, error = %v; want one L1 table", manifest, err)
+	}
+	output := filepath.Join(tablesDir, fmt.Sprintf("%06d.sst", manifest.Tables[0].ID))
+	if _, err := os.Stat(output); err != nil {
+		t.Fatalf("compaction output referenced by the on-disk manifest was deleted: %v", err)
+	}
+
+	writeManifest = storage.WriteManifest
+	db, err = Open(options)
+	if err != nil {
+		t.Fatalf("Open() after failed compaction install error = %v", err)
+	}
+	defer db.Close()
+	if value, ok := db.Get([]byte("key")); !ok || string(value) != "value" {
+		t.Fatalf("Get(key) = %q, %v", value, ok)
+	}
 }

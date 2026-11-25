@@ -83,6 +83,10 @@ func (w *WAL) Close() error {
 	return w.file.Close()
 }
 
+// Replay calls fn for every complete record in the log, in order. An
+// incomplete final record (left by a crash mid-append) is cut off with
+// Truncate and the truncation is synced, so later appends start directly after
+// the last complete record instead of after the torn bytes.
 func (w *WAL) Replay(fn func(memtable.Entry) error) error {
 	w.mu.Lock()
 	defer w.mu.Unlock()
@@ -91,6 +95,9 @@ func (w *WAL) Replay(fn func(memtable.Entry) error) error {
 		return err
 	}
 
+	// validEnd is the byte offset just past the last complete record.
+	var validEnd int64
+	torn := false
 	for {
 		header := make([]byte, headerSize)
 
@@ -101,7 +108,8 @@ func (w *WAL) Replay(fn func(memtable.Entry) error) error {
 		}
 
 		if err == io.ErrUnexpectedEOF {
-			break // incomplete final record
+			torn = true // incomplete final record header
+			break
 		}
 
 		if err != nil {
@@ -126,6 +134,7 @@ func (w *WAL) Replay(fn func(memtable.Entry) error) error {
 
 		if _, err := io.ReadFull(w.file, payload); err != nil {
 			if err == io.EOF || err == io.ErrUnexpectedEOF {
+				torn = true // incomplete final record payload
 				break
 			}
 			return err
@@ -150,6 +159,16 @@ func (w *WAL) Replay(fn func(memtable.Entry) error) error {
 		}
 
 		if err := fn(memtable.Entry{Key: key, Value: value, Seq: seq, Tombstone: tombstone}); err != nil {
+			return err
+		}
+		validEnd += int64(len(record))
+	}
+
+	if torn {
+		if err := w.file.Truncate(validEnd); err != nil {
+			return err
+		}
+		if err := w.file.Sync(); err != nil {
 			return err
 		}
 	}

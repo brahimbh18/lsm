@@ -91,3 +91,63 @@ func TestReplayRejectsCorruptRecord(t *testing.T) {
 	}
 	w.Close()
 }
+
+func TestReplayTruncatesIncompleteTailBeforeAppend(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "wal.log")
+	w, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Append([]byte("a"), []byte("1"), 1); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	complete, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Simulate a crash in the middle of appending a second record: a full
+	// header that promises a 1-byte key and 5-byte value, but only the key.
+	file, err := os.OpenFile(path, os.O_WRONLY|os.O_APPEND, 0644)
+	if err != nil {
+		t.Fatal(err)
+	}
+	torn := append(encode(memtable.Entry{Key: []byte("b"), Value: []byte("value"), Seq: 2})[:headerSize], 'b')
+	if _, err := file.Write(torn); err != nil {
+		t.Fatal(err)
+	}
+	if err := file.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	w, err = Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Replay(func(memtable.Entry) error { return nil }); err != nil {
+		t.Fatalf("Replay() with torn tail error = %v", err)
+	}
+	if info, err := os.Stat(path); err != nil || info.Size() != complete.Size() {
+		t.Fatalf("size after replay = %v (err %v), want %d", info.Size(), err, complete.Size())
+	}
+	if err := w.Append([]byte("c"), []byte("3"), 3); err != nil {
+		t.Fatal(err)
+	}
+
+	var got []memtable.Entry
+	if err := w.Replay(func(entry memtable.Entry) error {
+		got = append(got, entry)
+		return nil
+	}); err != nil {
+		t.Fatalf("second Replay() error = %v", err)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 2 || got[0].Seq != 1 || got[1].Seq != 3 || string(got[1].Key) != "c" {
+		t.Fatalf("replayed entries = %+v, want seq 1 (a) then seq 3 (c)", got)
+	}
+}
