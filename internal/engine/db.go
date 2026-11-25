@@ -67,12 +67,16 @@ type DB struct {
 	manifestMu sync.Mutex
 	// writeMu guards the write-group queue: pending, leading, and
 	// writesClosed. It is never held while doing I/O.
-	writeMu          sync.Mutex
-	writeCond        *sync.Cond
-	pending          []*writeRequest
-	leading          bool
-	writesClosed     bool
-	closeMu          sync.Mutex
+	writeMu      sync.Mutex
+	writeCond    *sync.Cond
+	pending      []*writeRequest
+	leading      bool
+	writesClosed bool
+	closeMu      sync.Mutex
+	// applyMu makes a write group's memtable inserts atomic for readers:
+	// the leader holds it exclusively while inserting, Get holds it shared
+	// while looking up memtables.
+	applyMu          sync.RWMutex
 	active           *memTableState
 	frozenMemtables  []*flushTask
 	flushQueue       chan *flushTask

@@ -2,6 +2,7 @@ package wal
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
@@ -149,5 +150,65 @@ func TestReplayTruncatesIncompleteTailBeforeAppend(t *testing.T) {
 	}
 	if len(got) != 2 || got[0].Seq != 1 || got[1].Seq != 3 || string(got[1].Key) != "c" {
 		t.Fatalf("replayed entries = %+v, want seq 1 (a) then seq 3 (c)", got)
+	}
+}
+
+func TestReplayAppliesBatchesAllOrNothing(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "wal.log")
+	w, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	complete := [][]memtable.Entry{
+		{{Key: []byte("single"), Value: []byte("1"), Seq: 1}},
+		{{Key: []byte("a"), Value: []byte("2"), Seq: 2}, {Key: []byte("b"), Seq: 3, Tombstone: true}},
+	}
+	if err := w.AppendBatches(complete); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	validSize, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Simulate a crash in the middle of a three-record batch: the first two
+	// records reached the disk whole, the third did not reach it at all.
+	torn := []memtable.Entry{
+		{Key: []byte("x"), Value: []byte("4"), Seq: 4},
+		{Key: []byte("y"), Value: []byte("5"), Seq: 5},
+	}
+	file, err := os.OpenFile(path, os.O_WRONLY|os.O_APPEND, 0644)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, entry := range torn {
+		if _, err := file.Write(appendRecord(nil, entry, true)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := file.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	w, err = Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer w.Close()
+	var keys []string
+	if err := w.Replay(func(entry memtable.Entry) error {
+		keys = append(keys, string(entry.Key))
+		return nil
+	}); err != nil {
+		t.Fatalf("Replay() error = %v", err)
+	}
+	if got := fmt.Sprint(keys); got != "[single a b]" {
+		t.Fatalf("replayed keys = %s, want only the complete batches", got)
+	}
+	if info, err := os.Stat(path); err != nil || info.Size() != validSize.Size() {
+		t.Fatalf("size after replay = %d, want %d (unfinished batch truncated)", info.Size(), validSize.Size())
 	}
 }

@@ -36,13 +36,15 @@ func (db *DB) Get(key []byte) (value []byte, found bool, err error) {
 	db.mu.Unlock()
 	defer db.releaseTableRefs(tables)
 
-	if entry, ok := active.Lookup(key); ok {
-		return visibleValue(entry)
+	// Look up memtables under applyMu so a batch is seen whole or not at all.
+	db.applyMu.RLock()
+	entry, ok := active.Lookup(key)
+	for index := len(frozen) - 1; !ok && index >= 0; index-- {
+		entry, ok = frozen[index].Lookup(key)
 	}
-	for index := len(frozen) - 1; index >= 0; index-- {
-		if entry, ok := frozen[index].Lookup(key); ok {
-			return visibleValue(entry)
-		}
+	db.applyMu.RUnlock()
+	if ok {
+		return visibleValue(entry)
 	}
 	if _, ok := db.flushStorage.(compactableStorage); !ok {
 		return nil, false, nil

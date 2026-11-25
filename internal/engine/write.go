@@ -7,10 +7,11 @@ import (
 	"lsm/internal/wal"
 )
 
-// writeRequest is one Put or Delete waiting to be committed by a write group.
+// writeRequest is one atomic write (a Put, a Delete, or a Batch) waiting to
+// be committed by a write group.
 type writeRequest struct {
-	entry memtable.Entry
-	err   error
+	entries []memtable.Entry
+	err     error
 	// wake receives true when this request's goroutine must lead the next
 	// group, or false once another leader has committed the request.
 	wake chan bool
@@ -49,11 +50,22 @@ func (db *DB) checkWritableLocked() error {
 }
 
 func (db *DB) Put(key, value []byte) error {
-	return db.write(key, value, false)
+	return db.write([]memtable.Entry{{Key: key, Value: value}})
 }
 
 func (db *DB) Delete(key []byte) error {
-	return db.write(key, nil, true)
+	return db.write([]memtable.Entry{{Key: key, Tombstone: true}})
+}
+
+// Write applies every operation in batch atomically: after a crash either
+// all of them are recovered or none, and a reader never observes some
+// without the others. Operations take effect in the order they were added,
+// so a later operation on the same key wins. An empty batch does nothing.
+func (db *DB) Write(batch *Batch) error {
+	if batch == nil || len(batch.entries) == 0 {
+		return nil
+	}
+	return db.write(batch.entries)
 }
 
 // write commits one entry using leader/follower group commit. Writers queue
@@ -66,11 +78,8 @@ func (db *DB) Delete(key []byte) error {
 //
 // Only the leader touches the WAL, memtable, and rotation, so no lock is held
 // across the write path, and Close waits for the current leader to finish.
-func (db *DB) write(key, value []byte, tombstone bool) error {
-	request := &writeRequest{
-		entry: memtable.Entry{Key: key, Value: value, Tombstone: tombstone},
-		wake:  make(chan bool, 1),
-	}
+func (db *DB) write(entries []memtable.Entry) error {
+	request := &writeRequest{entries: entries, wake: make(chan bool, 1)}
 	db.writeMu.Lock()
 	if db.writesClosed {
 		db.writeMu.Unlock()
@@ -123,9 +132,16 @@ func (db *DB) commitGroup(group []*writeRequest, leader *writeRequest) error {
 		}
 	}
 
+	count := 0
+	batches := make([][]memtable.Entry, len(group))
+	for index, request := range group {
+		count += len(request.entries)
+		batches[index] = request.entries
+	}
+
 	db.mu.Lock()
 	err := db.checkWritableLocked()
-	if err == nil && ^uint64(0)-db.lastSequence < uint64(len(group)) {
+	if err == nil && ^uint64(0)-db.lastSequence < uint64(count) {
 		err = ErrSequenceOverflow
 	}
 	if err != nil {
@@ -133,17 +149,22 @@ func (db *DB) commitGroup(group []*writeRequest, leader *writeRequest) error {
 		finish(err)
 		return nil
 	}
-	entries := make([]memtable.Entry, len(group))
-	for index, request := range group {
-		db.lastSequence++
-		request.entry.Seq = db.lastSequence
-		entries[index] = request.entry
+	// Sequence numbers follow queue order, and within a batch the order in
+	// which its operations were added.
+	entries := make([]memtable.Entry, 0, count)
+	for _, request := range group {
+		for index := range request.entries {
+			db.lastSequence++
+			request.entries[index].Seq = db.lastSequence
+			entries = append(entries, request.entries[index])
+		}
 	}
 	active := db.active
 	db.mu.Unlock()
 
-	// WAL append, then one sync for the group, then memtable visibility.
-	if err := db.appendToWAL(active.wal, entries); err != nil {
+	// WAL append (each request is one atomic batch), then one sync for the
+	// group, then memtable visibility.
+	if err := db.appendToWAL(active.wal, batches); err != nil {
 		finish(db.setWriteError(err))
 		return nil
 	}
@@ -151,15 +172,20 @@ func (db *DB) commitGroup(group []*writeRequest, leader *writeRequest) error {
 		finish(db.setWriteError(err))
 		return nil
 	}
+	// Insert the whole group while holding applyMu, which Get takes for its
+	// memtable lookups, so no reader can see part of a batch.
 	var bytesWritten int64
+	db.applyMu.Lock()
 	for _, entry := range entries {
 		if err := active.table.PutEntry(entry); err != nil {
+			db.applyMu.Unlock()
 			finish(db.setWriteError(err))
 			return nil
 		}
 		bytesWritten += int64(len(entry.Key) + len(entry.Value))
 		db.log(2, "[WRITE] key=%s seq=%d wal=%s", entry.Key, entry.Seq, active.wal.Path())
 	}
+	db.applyMu.Unlock()
 	db.mu.Lock()
 	db.stats.RecordsWritten += len(entries)
 	db.stats.BytesWritten += bytesWritten
@@ -173,13 +199,15 @@ func (db *DB) commitGroup(group []*writeRequest, leader *writeRequest) error {
 	return db.rotate(active)
 }
 
-func (db *DB) appendToWAL(log *wal.WAL, entries []memtable.Entry) error {
+func (db *DB) appendToWAL(log *wal.WAL, batches [][]memtable.Entry) error {
 	if db.appendEntryHook == nil {
-		return log.AppendEntries(entries)
+		return log.AppendBatches(batches)
 	}
-	for _, entry := range entries {
-		if err := db.appendEntryHook(log, entry); err != nil {
-			return err
+	for _, batch := range batches {
+		for _, entry := range batch {
+			if err := db.appendEntryHook(log, entry); err != nil {
+				return err
+			}
 		}
 	}
 	return nil

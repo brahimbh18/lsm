@@ -69,6 +69,8 @@ Rules:
 
 - A tombstone always has `valueLen = 0`. A tombstone with a value is rejected
   as corrupt on read.
+- **WAL only:** the next bit (bit 30) is the **batch flag**, described in the
+  WAL section. SSTables do not use it.
 - Because the top bit is taken, a key can be at most 2³¹−1 bytes.
 - An **empty value** (`valueLen = 0`, bit clear) is a real value and is
   different from a tombstone.
@@ -94,6 +96,31 @@ one WAL record:
 
 - **CRC**: CRC-32 (IEEE, `crc32.ChecksumIEEE`) over the header, key and value.
 - **Record size** = 16 + keyLen + valueLen + 4.
+
+### Atomic batches
+
+A `Batch` (several puts and deletes applied together) is written as
+consecutive records. Every record **except the last** has bit 30 of `keyLen`
+set, meaning "more records of this batch follow". A single `Put` or `Delete`
+is a batch of one: its bit is clear.
+
+```text
+ keyLen field in a WAL record
+ ┌─┬─┬─────────────────────────────────────────────┐
+ │T│M│           real key length (30 bits)          │
+ └─┴─┴─────────────────────────────────────────────┘
+  ▲ ▲
+  │ └── 1 = more records of this batch follow (M)
+  └──── 1 = tombstone (T)
+
+ batch {put a, put b, delete c}:  [a  M=1] [b  M=1] [c  T=1 M=0]
+                                   └──── applied only once c is read ────┘
+```
+
+Replay holds a batch's records until it reads the one with `M=0`, then applies
+them all. If the file ends first, because a crash cut the batch short, the
+whole batch is dropped and the file is truncated back to where it began. WAL
+keys are therefore limited to 2³⁰−1 bytes.
 
 ### Example
 
@@ -141,14 +168,15 @@ offset  bytes                                            meaning
                                                          ▼
                                               apply entry, next record
 
-torn tail → Truncate the file to the end of the last complete record, fsync,
-            stop reading. New appends start right after that record.
+torn tail → Truncate the file to the end of the last complete batch, fsync,
+            stop reading. New appends start right after that batch.
 ```
 
 | Situation | Replay result |
 |---|---|
 | Clean end of file | done |
 | Last record cut short (crash mid-append) | truncated away, replay succeeds |
+| File ends inside a batch (last record has `M=1`) | the whole unfinished batch is dropped and truncated away |
 | Complete record with wrong CRC | `ErrCorruptRecord`, `Open` fails |
 | Tombstone with `valueLen ≠ 0` | `ErrCorruptRecord` |
 | `keyLen + valueLen > 64 MiB` | `ErrCorruptRecord` (guards against huge allocations from garbage lengths; the RESP server caps values at 1 MiB) |

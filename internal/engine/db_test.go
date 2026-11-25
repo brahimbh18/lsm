@@ -1948,3 +1948,141 @@ func TestOpenRestoresSequenceFromManifest(t *testing.T) {
 		})
 	}
 }
+
+func TestWriteBatchAppliesAllOperationsInOrder(t *testing.T) {
+	directory := t.TempDir()
+	db, err := Open(Options{DataDir: directory})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Put([]byte("c"), []byte("to-delete")); err != nil {
+		t.Fatal(err)
+	}
+	var batch Batch
+	key, value := []byte("a"), []byte("first")
+	batch.Put(key, value)
+	key[0], value[0] = 'X', 'X' // the batch copied its input
+	batch.Put([]byte("b"), nil) // empty value, not a delete
+	batch.Delete([]byte("c"))
+	batch.Put([]byte("a"), []byte("second")) // later operation wins
+	if batch.Len() != 4 {
+		t.Fatalf("Len() = %d, want 4", batch.Len())
+	}
+	if err := db.Write(&batch); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Write(&Batch{}); err != nil {
+		t.Fatalf("empty Write() error = %v", err)
+	}
+	check := func(db *DB) {
+		t.Helper()
+		if value, ok := get(t, db, []byte("a")); !ok || string(value) != "second" {
+			t.Fatalf("Get(a) = %q, %v; want second", value, ok)
+		}
+		if value, ok := get(t, db, []byte("b")); !ok || len(value) != 0 {
+			t.Fatalf("Get(b) = %q, %v; want empty value", value, ok)
+		}
+		if _, ok := get(t, db, []byte("c")); ok {
+			t.Fatal("Get(c) found a key the batch deleted")
+		}
+	}
+	check(db)
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	db, err = Open(Options{DataDir: directory}) // replayed from the WAL
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	check(db)
+}
+
+func TestCrashInsideBatchRecoversNoneOfIt(t *testing.T) {
+	directory := t.TempDir()
+	db, err := Open(Options{DataDir: directory})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Put([]byte("before"), []byte("kept")); err != nil {
+		t.Fatal(err)
+	}
+	var batch Batch
+	for _, key := range []string{"x", "y", "z"} {
+		batch.Put([]byte(key), []byte("batch-value"))
+	}
+	if err := db.Write(&batch); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Simulate a crash while the batch was being written: its last record
+	// is cut short, so only "x" and "y" reached the disk whole.
+	path := walPath(filepath.Join(directory, "wal"), 1)
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Truncate(path, info.Size()-3); err != nil {
+		t.Fatal(err)
+	}
+
+	db, err = Open(Options{DataDir: directory})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if value, ok := get(t, db, []byte("before")); !ok || string(value) != "kept" {
+		t.Fatalf("Get(before) = %q, %v", value, ok)
+	}
+	for _, key := range []string{"x", "y", "z"} {
+		if _, ok := get(t, db, []byte(key)); ok {
+			t.Fatalf("key %s of a partly written batch was recovered", key)
+		}
+	}
+}
+
+func TestReadersNeverSeePartOfABatch(t *testing.T) {
+	db, err := Open(Options{DataDir: t.TempDir(), SyncPolicy: SyncPolicyNever})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	// Every batch sets a and b to the same, increasing version.
+	stop := make(chan struct{})
+	writerDone := make(chan struct{})
+	go func() {
+		defer close(writerDone)
+		for version := 0; ; version++ {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			var batch Batch
+			value := fmt.Appendf(nil, "%09d", version)
+			batch.Put([]byte("a"), value)
+			batch.Put([]byte("b"), value)
+			if err := db.Write(&batch); err != nil {
+				t.Errorf("Write() error = %v", err)
+				return
+			}
+		}
+	}()
+	// Reading a and then b, b can never be older than a: if a reader could
+	// see a batch's first insert without its second, b would lag behind.
+	deadline := time.Now().Add(300 * time.Millisecond)
+	for time.Now().Before(deadline) {
+		a, _ := get(t, db, []byte("a"))
+		b, _ := get(t, db, []byte("b"))
+		if string(b) < string(a) {
+			close(stop)
+			<-writerDone
+			t.Fatalf("read a=%s then b=%s: saw part of a batch", a, b)
+		}
+	}
+	close(stop)
+	<-writerDone
+}

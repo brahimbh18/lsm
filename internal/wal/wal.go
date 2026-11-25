@@ -11,7 +11,10 @@ import (
 	"lsm/internal/memtable"
 )
 
-var ErrCorruptRecord = errors.New("corrupt WAL record")
+var (
+	ErrCorruptRecord = errors.New("corrupt WAL record")
+	ErrKeyTooLarge   = errors.New("key exceeds the WAL key length limit")
+)
 
 type WAL struct {
 	mu   sync.Mutex
@@ -55,6 +58,9 @@ func (w *WAL) AppendEntry(entry memtable.Entry) error {
 	if entry.Tombstone && len(entry.Value) != 0 {
 		return ErrCorruptRecord
 	}
+	if len(entry.Key) > MaxKeyLength {
+		return ErrKeyTooLarge
+	}
 	record := encode(entry)
 
 	n, err := w.file.Write(record)
@@ -69,20 +75,28 @@ func (w *WAL) AppendEntry(entry memtable.Entry) error {
 	return nil
 }
 
-// AppendEntries encodes all entries and appends them with a single write.
-// If the write fails part-way, the earlier records may be on disk; replay
-// keeps complete records and truncates a torn last one.
-func (w *WAL) AppendEntries(entries []memtable.Entry) error {
+// AppendBatches encodes every batch and appends them all with a single
+// write. Each batch is atomic: all records but its last carry the batch
+// flag, so replay applies a batch only if all of its records are present.
+// A single write is a batch of one.
+func (w *WAL) AppendBatches(batches [][]memtable.Entry) error {
 	size := 0
-	for _, entry := range entries {
-		if entry.Tombstone && len(entry.Value) != 0 {
-			return ErrCorruptRecord
+	for _, batch := range batches {
+		for _, entry := range batch {
+			if entry.Tombstone && len(entry.Value) != 0 {
+				return ErrCorruptRecord
+			}
+			if len(entry.Key) > MaxKeyLength {
+				return ErrKeyTooLarge
+			}
+			size += headerSize + len(entry.Key) + len(entry.Value) + checksumSize
 		}
-		size += headerSize + len(entry.Key) + len(entry.Value) + checksumSize
 	}
 	records := make([]byte, 0, size)
-	for _, entry := range entries {
-		records = appendRecord(records, entry)
+	for _, batch := range batches {
+		for index, entry := range batch {
+			records = appendRecord(records, entry, index < len(batch)-1)
+		}
 	}
 
 	w.mu.Lock()
@@ -111,10 +125,12 @@ func (w *WAL) Close() error {
 	return w.file.Close()
 }
 
-// Replay calls fn for every complete record in the log, in order. An
-// incomplete final record (left by a crash mid-append) is cut off with
-// Truncate and the truncation is synced, so later appends start directly after
-// the last complete record instead of after the torn bytes.
+// Replay calls fn for every record of every complete batch, in order. A
+// batch is applied only once its last record has been read, so a batch cut
+// short by a crash is never partly applied. An incomplete tail (a torn
+// record, or the records of an unfinished batch) is cut off with Truncate and
+// the truncation is synced, so later appends start directly after the last
+// complete batch instead of after the torn bytes.
 func (w *WAL) Replay(fn func(memtable.Entry) error) error {
 	w.mu.Lock()
 	defer w.mu.Unlock()
@@ -123,8 +139,11 @@ func (w *WAL) Replay(fn func(memtable.Entry) error) error {
 		return err
 	}
 
-	// validEnd is the byte offset just past the last complete record.
-	var validEnd int64
+	// validEnd is the byte offset just past the last complete batch; offset
+	// is just past the last complete record; pending holds the records of a
+	// batch whose last record has not been read yet.
+	var validEnd, offset int64
+	var pending []memtable.Entry
 	torn := false
 	for {
 		header := make([]byte, headerSize)
@@ -146,7 +165,8 @@ func (w *WAL) Replay(fn func(memtable.Entry) error) error {
 
 		encodedKeyLen := binary.BigEndian.Uint32(header[:4])
 		tombstone := encodedKeyLen&tombstoneFlag != 0
-		keyLen := encodedKeyLen &^ tombstoneFlag
+		more := encodedKeyLen&moreFlag != 0
+		keyLen := encodedKeyLen &^ (tombstoneFlag | moreFlag)
 		valueLen := binary.BigEndian.Uint32(header[4:8])
 		seq := binary.BigEndian.Uint64(header[8:16])
 		if tombstone && valueLen != 0 {
@@ -186,10 +206,21 @@ func (w *WAL) Replay(fn func(memtable.Entry) error) error {
 			value = nil
 		}
 
-		if err := fn(memtable.Entry{Key: key, Value: value, Seq: seq, Tombstone: tombstone}); err != nil {
-			return err
+		offset += int64(len(record))
+		pending = append(pending, memtable.Entry{Key: key, Value: value, Seq: seq, Tombstone: tombstone})
+		if more {
+			continue
 		}
-		validEnd += int64(len(record))
+		for _, entry := range pending {
+			if err := fn(entry); err != nil {
+				return err
+			}
+		}
+		pending = pending[:0]
+		validEnd = offset
+	}
+	if len(pending) > 0 {
+		torn = true // the log ends inside a batch: drop the whole batch
 	}
 
 	if torn {
