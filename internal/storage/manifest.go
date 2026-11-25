@@ -23,6 +23,11 @@ type TableMeta struct {
 type Manifest struct {
 	Tables       []TableMeta `json:"tables"`
 	MinLiveWALID uint64      `json:"min_live_wal_id,omitempty"`
+	// MaxSequence is the highest sequence number ever installed in an
+	// SSTable. It never decreases, even when compaction drops the entry that
+	// carried it, so recovery can restore the sequence counter without
+	// reading any table.
+	MaxSequence uint64 `json:"max_sequence,omitempty"`
 }
 
 // ManifestExists reports whether directory contains a MANIFEST file.

@@ -167,6 +167,7 @@ func (db *DB) compactOneTriggeredLevel() (bool, error) {
 	updated := storage.Manifest{
 		Tables:       make([]storage.TableMeta, 0, len(current.Tables)-len(inputs)+1),
 		MinLiveWALID: current.MinLiveWALID,
+		MaxSequence:  current.MaxSequence,
 	}
 	for _, table := range current.Tables {
 		if _, remove := inputIDs[table.ID]; !remove {

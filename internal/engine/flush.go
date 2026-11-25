@@ -75,6 +75,7 @@ func (db *DB) flush(task *flushTask) error {
 	db.mu.RLock()
 	manifest := db.manifest
 	manifest.Tables = append(append([]storage.TableMeta(nil), db.manifest.Tables...), meta)
+	manifest.MaxSequence = max(manifest.MaxSequence, summary.MaxSequence)
 	if task.state.walThroughID >= manifest.MinLiveWALID {
 		if task.state.walThroughID == ^uint64(0) {
 			db.mu.RUnlock()

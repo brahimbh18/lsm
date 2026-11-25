@@ -318,7 +318,8 @@ not listed here is not part of the database (`Open` deletes it).
     { "id": 7, "level": 0, "size": 75,   "smallest": "YXBwbGU=", "largest": "Y2F0" },
     { "id": 5, "level": 1, "size": 4120, "smallest": "YQ==",     "largest": "bQ==" }
   ],
-  "min_live_wal_id": 4
+  "min_live_wal_id": 4,
+  "max_sequence": 1234
 }
 ```
 
@@ -330,6 +331,7 @@ not listed here is not part of the database (`Open` deletes it).
 | `tables[].smallest` | base64 | smallest key in the table (`"YXBwbGU="` = `"apple"`) |
 | `tables[].largest` | base64 | largest key in the table (`"Y2F0"` = `"cat"`) |
 | `min_live_wal_id` | number | WALs with a **lower** ID are already in SSTables; omitted when 0 |
+| `max_sequence` | number | highest sequence number ever written to an SSTable; never decreases, even when compaction drops the entry that carried it. `Open` restores the sequence counter from it without reading tables. Omitted when 0 |
 
 Keys are `[]byte` in Go, which `encoding/json` writes as base64.
 
@@ -411,6 +413,3 @@ Only after step 4 may the engine delete WALs or compaction inputs.
 - **No WAL magic number or version**: only SSTables are self-identifying.
 - **No Bloom filter**, so every table whose key range covers the key is
   searched.
-- **Recovery reads every table in full** to find the highest sequence number;
-  storing it in the footer or the manifest would make `Open` read only
-  metadata.

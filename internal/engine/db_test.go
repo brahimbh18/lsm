@@ -1372,12 +1372,15 @@ func TestCompactionKeepsOutputWhenManifestInstallFails(t *testing.T) {
 	}
 }
 
-func TestOpenFailsWhenManifestTableBlockIsCorrupt(t *testing.T) {
+// Open reads only each table's footer and index, so damage inside a data
+// block is reported by the read that hits it, not at startup.
+func TestCorruptBlockIsReportedOnReadNotOpen(t *testing.T) {
 	directory := t.TempDir()
 	db, err := Open(testOptions(directory))
 	if err != nil {
 		t.Fatal(err)
 	}
+	// Each write fills the 10-byte memtable, so each key gets its own table.
 	for index := 0; index < 5; index++ {
 		if err := db.Put([]byte(fmt.Sprintf("key-%d", index)), []byte("value")); err != nil {
 			t.Fatal(err)
@@ -1394,7 +1397,7 @@ func TestOpenFailsWhenManifestTableBlockIsCorrupt(t *testing.T) {
 		t.Fatalf("manifest = %+v, error = %v", manifest, err)
 	}
 
-	// Flip one byte inside the first block's value; footer and index stay valid.
+	// Flip one byte inside the first table's only block; footer and index stay valid.
 	path := filepath.Join(directory, "tables", fmt.Sprintf("%06d.sst", manifest.Tables[0].ID))
 	data, err := os.ReadFile(path)
 	if err != nil {
@@ -1405,11 +1408,24 @@ func TestOpenFailsWhenManifestTableBlockIsCorrupt(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if db, err := Open(testOptions(directory)); !errors.Is(err, sstable.ErrChecksumMismatch) {
-		if db != nil {
-			_ = db.Close()
+	db, err = Open(testOptions(directory))
+	if err != nil {
+		t.Fatalf("Open() with a corrupt data block error = %v", err)
+	}
+	defer db.Close()
+	corrupt := 0
+	for index := 0; index < 5; index++ {
+		key := []byte(fmt.Sprintf("key-%d", index))
+		value, ok, err := db.Get(key)
+		switch {
+		case errors.Is(err, sstable.ErrChecksumMismatch):
+			corrupt++
+		case err != nil || !ok || string(value) != "value":
+			t.Fatalf("Get(%s) = %q, %v, %v", key, value, ok, err)
 		}
-		t.Fatalf("Open() error = %v, want %v", err, sstable.ErrChecksumMismatch)
+	}
+	if corrupt != 1 {
+		t.Fatalf("%d reads reported the corrupt block, want exactly 1", corrupt)
 	}
 }
 
@@ -1746,5 +1762,52 @@ func TestCompactionEvictsDeletedTablesFromCache(t *testing.T) {
 		if value, ok := get(t, db, []byte(key)); !ok || string(value) != "value-"+key+"!!" {
 			t.Fatalf("Get(%s) after compaction = %q, %v", key, value, ok)
 		}
+	}
+}
+
+func TestOpenRestoresSequenceFromManifest(t *testing.T) {
+	directory := t.TempDir()
+	db, err := Open(testOptions(directory))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for index := 0; index < 5; index++ {
+		if err := db.Put([]byte(fmt.Sprintf("key-%d", index)), []byte("value")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := db.WaitForFlushes(); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	tablesDir := filepath.Join(directory, "tables")
+	manifest, err := storage.ReadManifest(tablesDir)
+	if err != nil || manifest.MaxSequence != 5 {
+		t.Fatalf("manifest max sequence = %d (error %v), want 5", manifest.MaxSequence, err)
+	}
+
+	for _, test := range []struct {
+		name        string
+		maxSequence uint64
+	}{
+		{"from manifest", 5},
+		{"legacy manifest without max_sequence", 0},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			manifest.MaxSequence = test.maxSequence
+			if err := storage.WriteManifest(tablesDir, manifest); err != nil {
+				t.Fatal(err)
+			}
+			db, err := Open(testOptions(directory))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer db.Close()
+			if db.lastSequence != 5 {
+				t.Fatalf("restored sequence = %d, want 5", db.lastSequence)
+			}
+		})
 	}
 }

@@ -96,6 +96,12 @@ func Open(options Options) (*DB, error) {
 		}
 		return store.OpenTable(id)
 	})
+	opened := false
+	defer func() {
+		if !opened {
+			db.tables.close() // release tables cached before a failure
+		}
+	}()
 	manifestExists, err := storage.ManifestExists(tablesDir)
 	if err != nil {
 		return nil, err
@@ -127,6 +133,11 @@ func Open(options Options) (*DB, error) {
 				continue
 			}
 			db.manifest.Tables = append(db.manifest.Tables, meta)
+			sequence, seqErr := sstable.MaxSequence(table.Data)
+			if seqErr != nil {
+				return nil, seqErr
+			}
+			db.manifest.MaxSequence = max(db.manifest.MaxSequence, sequence)
 		}
 		if err := writeManifest(tablesDir, db.manifest); err != nil {
 			return nil, err
@@ -145,20 +156,32 @@ func Open(options Options) (*DB, error) {
 		nextID = db.manifest.MinLiveWALID + 1
 	}
 
-	// Restore lastSequence from the manifest's tables; removeUnlistedTables
-	// has already deleted every other SSTable.
+	// Restore the sequence counter from the manifest. A manifest written
+	// before max_sequence existed has it at zero; derive it once by reading
+	// every table. Sequences start at 1, so zero with tables means "absent".
+	if db.manifest.MaxSequence == 0 {
+		for _, meta := range db.manifest.Tables {
+			table, err := tableStore.Read(meta.ID)
+			if err != nil {
+				return nil, fmt.Errorf("read SSTable %06d listed in manifest: %w", meta.ID, err)
+			}
+			sequence, err := sstable.MaxSequence(table.Data)
+			if err != nil {
+				return nil, fmt.Errorf("read SSTable %06d listed in manifest: %w", meta.ID, err)
+			}
+			db.manifest.MaxSequence = max(db.manifest.MaxSequence, sequence)
+		}
+	}
+	db.lastSequence = db.manifest.MaxSequence
+	// Check that every referenced table exists and has a valid footer and
+	// index, reading only those (not the data blocks). This also warms the
+	// table cache. Block corruption is detected later, when a read hits it.
 	for _, meta := range db.manifest.Tables {
-		table, err := tableStore.Read(meta.ID)
+		table, err := db.tables.acquire(meta.ID)
 		if err != nil {
-			return nil, fmt.Errorf("read SSTable %06d listed in manifest: %w", meta.ID, err)
+			return nil, fmt.Errorf("open SSTable %06d listed in manifest: %w", meta.ID, err)
 		}
-		sequence, err := sstable.MaxSequence(table.Data)
-		if err != nil {
-			return nil, fmt.Errorf("read SSTable %06d listed in manifest: %w", meta.ID, err)
-		}
-		if sequence > db.lastSequence {
-			db.lastSequence = sequence
-		}
+		db.tables.release(table)
 	}
 
 	sstableMaxSequence := db.lastSequence
@@ -241,6 +264,7 @@ func Open(options Options) (*DB, error) {
 	db.walSyncer = newWalSyncer(options.SyncPolicy, options.SyncInterval, db.active.wal, db.log)
 	db.startFlushWorker()
 	db.startCompactionWorker()
+	opened = true
 	return db, nil
 }
 
