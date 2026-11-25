@@ -35,7 +35,9 @@ When the active memtable reaches its configured byte count, the writer creates a
 
 ## Read flow
 
-`DB.Get` briefly takes `db.mu` to capture the active memtable, frozen memtable pointers, and manifest table metadata as one snapshot. It pins each table ID in that snapshot, releases the lock, then scans all captured layers and selects the matching entry with the greatest sequence. A newest tombstone returns not-found. It releases table pins when finished. For each SSTable whose manifest key range covers the key, it opens the file through `Storage.OpenTable`, which reads the footer and index, and reads at most one block.
+`DB.Get` briefly takes `db.mu` to capture the active memtable, frozen memtable pointers, and manifest table metadata as one snapshot. It pins each table ID in that snapshot and releases the lock. It then searches layers from newest to oldest and stops at the first layer that holds the key: the active memtable, frozen memtables (newest first), L0 tables (highest ID first, since only flushes create L0 tables and they allocate IDs in flush order), then L1, L2, and so on. A tombstone found first returns not-found. For each SSTable whose manifest key range covers the key, it opens the file through `Storage.OpenTable`, which reads the footer and index, and reads at most one block. It releases table pins when finished.
+
+Stopping early is correct because layer order matches sequence order: flushes and compactions move data only from newer layers to older ones, and L1+ tables within a level do not overlap. Recovery preserves this by replaying only WAL records whose sequence is above the highest sequence in the manifest's SSTables (see Startup and recovery).
 
 If a table whose key range covers the key fails to open or read (for example a block checksum mismatch), `Get` returns the error with no value instead of skipping that table: the damaged table might hold the newest version, so any answer could be stale. The RESP server replies `-ERR internal storage error` for `GET`, `MGET`, `EXISTS`, and `DEL` when a read fails.
 
@@ -51,7 +53,7 @@ Because `WriteManifest` syncs `tables/` before returning, the WAL deletion in `w
 
 `WAL.Replay` truncates an incomplete final record to the end of the last complete record and syncs the file, so appends after recovery are not hidden behind torn bytes. Recovery does not rotate/flush a large replayed memtable during open.
 
-The manifest boundary is advanced only by a successful ordered flush, in the same manifest update that installs the output SSTable. Thus compaction output IDs cannot affect recovery. A legacy manifest has no boundary; replaying leftover WALs can duplicate records that are already in SSTables, so `Get` compares sequence numbers across all snapshot layers rather than assuming memtable recency implies version recency.
+The manifest boundary is advanced only by a successful ordered flush, in the same manifest update that installs the output SSTable. Thus compaction output IDs cannot affect recovery. A manifest without a boundary (zero value, for example one rebuilt after a crash during the first flush) replays every WAL. Replay therefore skips any record whose sequence is at or below the highest sequence in the manifest's SSTables: flushes run in WAL order and sequences only grow, so such a record is already in an SSTable. This keeps every memtable entry newer than every SSTable entry, which the newest-first `Get` relies on.
 
 ## Compaction flow
 

@@ -238,6 +238,8 @@ func Open(options Options) (*DB, error) {
 		}
 	}
 
+	sstableMaxSequence := db.lastSequence
+
 	// Replay WALs at or above the manifest's minimum live ID. SSTable IDs are
 	// independent and must not be used to decide whether a WAL was flushed.
 	recoveredWALPaths := make([]string, 0, len(walIDs))
@@ -263,6 +265,15 @@ func Open(options Options) (*DB, error) {
 			return nil, err
 		}
 		err = recovered.Replay(func(entry memtable.Entry) error {
+			// Flushes run in WAL order and sequences only grow, so an entry at
+			// or below the SSTables' highest sequence is already in an
+			// SSTable. Skipping it keeps every memtable entry newer than every
+			// SSTable entry, which Get relies on. With a manifest WAL boundary
+			// this never skips anything; without one (a manifest rebuilt after
+			// a crash during the first flush) it drops already-flushed records.
+			if entry.Seq <= sstableMaxSequence {
+				return nil
+			}
 			if entry.Seq > db.lastSequence {
 				db.lastSequence = entry.Seq
 			}
@@ -583,10 +594,18 @@ func (db *DB) write(key, value []byte, tombstone bool) error {
 }
 
 // Get returns the newest value for key. found is false when the key does not
-// exist or its newest version is a tombstone. A non-nil error means a table
-// that could hold the key failed to open or read (for example a checksum
-// mismatch); the answer is then unknown, because that table might hold the
-// newest version, so no value is returned.
+// exist or its newest version is a tombstone.
+//
+// Layers are searched from newest to oldest, and the search stops at the
+// first layer holding the key: the active memtable, frozen memtables (newest
+// first), L0 tables (newest first), then L1, L2, and so on. This order matches
+// sequence order because flushes and compactions only move data from newer
+// layers to older ones, and recovery replays only WAL records newer than every
+// SSTable.
+//
+// A non-nil error means a table that had to be searched failed to open or
+// read (for example a checksum mismatch). No value is returned then, because
+// the damaged table might hold the newest version.
 func (db *DB) Get(key []byte) (value []byte, found bool, err error) {
 	db.mu.Lock()
 	active := db.active.table
@@ -601,22 +620,19 @@ func (db *DB) Get(key []byte) (value []byte, found bool, err error) {
 	db.mu.Unlock()
 	defer db.releaseTableRefs(tables)
 
-	var newest memtable.Entry
 	if entry, ok := active.Lookup(key); ok {
-		newest, found = entry, true
+		return visibleValue(entry)
 	}
 	for index := len(frozen) - 1; index >= 0; index-- {
-		if entry, ok := frozen[index].Lookup(key); ok && (!found || entry.Seq > newest.Seq) {
-			newest, found = entry, true
+		if entry, ok := frozen[index].Lookup(key); ok {
+			return visibleValue(entry)
 		}
 	}
 	tableStore, ok := db.flushStorage.(compactableStorage)
 	if !ok {
-		if found && !newest.Tombstone {
-			return newest.Value, true, nil
-		}
 		return nil, false, nil
 	}
+	sortNewestFirst(tables)
 	for _, meta := range tables {
 		if len(meta.Smallest) > 0 && (bytes.Compare(key, meta.Smallest) < 0 || bytes.Compare(key, meta.Largest) > 0) {
 			continue
@@ -632,14 +648,33 @@ func (db *DB) Get(key []byte) (value []byte, found bool, err error) {
 			db.log(1, "[GET] READ table=%06d error=%v", meta.ID, err)
 			return nil, false, fmt.Errorf("read SSTable %06d: %w", meta.ID, err)
 		}
-		if ok && (!found || entry.Seq > newest.Seq) {
-			newest, found = entry, true
+		if ok {
+			return visibleValue(entry)
 		}
 	}
-	if found && !newest.Tombstone {
-		return newest.Value, true, nil
-	}
 	return nil, false, nil
+}
+
+// visibleValue turns the newest entry for a key into Get's result: a
+// tombstone hides the key.
+func visibleValue(entry memtable.Entry) ([]byte, bool, error) {
+	if entry.Tombstone {
+		return nil, false, nil
+	}
+	return entry.Value, true, nil
+}
+
+// sortNewestFirst orders tables in search order: lower levels first, and
+// within L0, higher IDs first. L0 tables may overlap; they are created only by
+// flushes, which allocate IDs in flush order, so a higher ID is newer. Tables
+// within a level above L0 do not overlap, so their order does not matter.
+func sortNewestFirst(tables []storage.TableMeta) {
+	sort.Slice(tables, func(i, j int) bool {
+		if tables[i].Level != tables[j].Level {
+			return tables[i].Level < tables[j].Level
+		}
+		return tables[i].ID > tables[j].ID
+	})
 }
 
 func (db *DB) releaseTableRefs(tables []storage.TableMeta) {

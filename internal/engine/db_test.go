@@ -1472,3 +1472,75 @@ func TestGetReturnsErrorInsteadOfStaleValueWhenTableIsCorrupt(t *testing.T) {
 		t.Fatalf("Get(z) = %q, %v", value, ok)
 	}
 }
+
+// corruptTableHolding flips a byte inside the first SSTable that contains
+// marker, leaving its footer and index valid.
+func corruptTableHolding(t *testing.T, db *DB, marker string) {
+	t.Helper()
+	db.mu.RLock()
+	tables := append([]storage.TableMeta(nil), db.manifest.Tables...)
+	db.mu.RUnlock()
+	for _, meta := range tables {
+		path := filepath.Join(db.tablesDir, fmt.Sprintf("%06d.sst", meta.ID))
+		data, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if position := bytes.Index(data, []byte(marker)); position >= 0 {
+			data[position] ^= 0xff
+			if err := os.WriteFile(path, data, 0644); err != nil {
+				t.Fatal(err)
+			}
+			return
+		}
+	}
+	t.Fatalf("no SSTable holds %q", marker)
+}
+
+func TestGetStopsAtNewestLayerHoldingKey(t *testing.T) {
+	db, err := Open(testOptions(t.TempDir()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	// Two L0 tables, each holding a version of k (each write fills the memtable).
+	for _, value := range []string{"version-1!", "version-2!"} {
+		if err := db.Put([]byte("k"), []byte(value)); err != nil {
+			t.Fatal(err)
+		}
+		if err := db.WaitForFlushes(); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// The older table is never read: the newer L0 table answers first.
+	corruptTableHolding(t, db, "version-1!")
+	value, ok, err := db.Get([]byte("k"))
+	if err != nil || !ok || string(value) != "version-2!" {
+		t.Fatalf("Get(k) = %q, %v, %v; want version-2!, true, nil", value, ok, err)
+	}
+
+	// A memtable hit never reads SSTables at all.
+	corruptTableHolding(t, db, "version-2!")
+	if err := db.Put([]byte("k"), []byte("v3")); err != nil {
+		t.Fatal(err)
+	}
+	value, ok, err = db.Get([]byte("k"))
+	if err != nil || !ok || string(value) != "v3" {
+		t.Fatalf("Get(k) = %q, %v, %v; want v3, true, nil", value, ok, err)
+	}
+}
+
+func TestSortNewestFirst(t *testing.T) {
+	tables := []storage.TableMeta{
+		{ID: 3, Level: 1}, {ID: 5, Level: 0}, {ID: 1, Level: 2}, {ID: 9, Level: 0}, {ID: 7, Level: 0},
+	}
+	sortNewestFirst(tables)
+	var got []string
+	for _, table := range tables {
+		got = append(got, fmt.Sprintf("L%d/%d", table.Level, table.ID))
+	}
+	if want := "L0/9 L0/7 L0/5 L1/3 L2/1"; fmt.Sprint(got) != "["+want+"]" {
+		t.Fatalf("search order = %v, want [%s]", got, want)
+	}
+}
