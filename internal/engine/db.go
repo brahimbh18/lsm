@@ -57,15 +57,22 @@ type FlushStats struct {
 	FlushDuration      time.Duration
 	Compactions        int
 	CompactionDuration time.Duration
+	WriteGroups        int
 	QueueWaits         int
 	QueueWaitDuration  time.Duration
 }
 
 type DB struct {
-	mu               sync.RWMutex
-	manifestMu       sync.Mutex
-	queueMu          sync.Mutex
-	rotationMu       sync.Mutex
+	mu         sync.RWMutex
+	manifestMu sync.Mutex
+	// writeMu guards the write-group queue: pending, leading, and
+	// writesClosed. It is never held while doing I/O.
+	writeMu          sync.Mutex
+	writeCond        *sync.Cond
+	pending          []*writeRequest
+	leading          bool
+	writesClosed     bool
+	closeMu          sync.Mutex
 	active           *memTableState
 	frozenMemtables  []*flushTask
 	flushQueue       chan *flushTask
@@ -77,7 +84,6 @@ type DB struct {
 	flushErr         error
 	writeErr         error
 	flushCond        *sync.Cond
-	rotationCond     *sync.Cond
 	nextMemtableID   uint64
 	manifest         storage.Manifest
 	tableRefs        map[uint64]int
@@ -90,7 +96,6 @@ type DB struct {
 	closed           bool
 	lastSequence     uint64
 	flushPending     int
-	rotating         bool
 	newStateHook     func(uint64, *wal.WAL) (*memTableState, error)
 	appendEntryHook  func(*wal.WAL, memtable.Entry) error
 }
@@ -117,10 +122,19 @@ func (db *DB) FlushStats() FlushStats {
 }
 
 func (db *DB) Close() error {
-	db.queueMu.Lock()
-	defer db.queueMu.Unlock()
-	db.rotationMu.Lock()
-	defer db.rotationMu.Unlock()
+	db.closeMu.Lock()
+	defer db.closeMu.Unlock()
+
+	// Refuse new writes, then wait for queued write groups to drain. The
+	// leader may be rotating, which can block on the flush queue; the flush
+	// worker keeps draining it, so this wait always ends.
+	db.writeMu.Lock()
+	db.writesClosed = true
+	for db.leading {
+		db.writeCond.Wait()
+	}
+	db.writeMu.Unlock()
+
 	db.mu.Lock()
 	if db.closed {
 		db.mu.Unlock()

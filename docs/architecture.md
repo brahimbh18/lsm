@@ -36,9 +36,9 @@ The `tables/MANIFEST` file is JSON containing a `Tables` list and `min_live_wal_
 
 ## Write flow
 
-`DB.Put` and `DB.Delete` call `DB.write` (`internal/engine/write.go`). It serializes writers with `queueMu`, checks closed/error/sequence-overflow state, increments `lastSequence`, appends to the active WAL, applies the selected WAL sync policy, then inserts into the active memtable. `MemTable.PutEntry` clones key/value slices. `always` syncs before the write returns; `everysec` marks the active WAL dirty for background sync and syncs it during rotation or close; `never` does not request sync. Consequently, an acknowledged write under `everysec` or `never` can be lost after abrupt failure before its WAL is durable.
+`DB.Put` and `DB.Delete` call `DB.write` (`internal/engine/write.go`), which uses leader/follower group commit. Each writer queues a request under `writeMu`. If no write group is running, that writer becomes the leader; otherwise it waits. The leader takes every queued request, checks closed/error/sequence-overflow state, assigns consecutive sequence numbers in queue order, appends all records to the active WAL with one `write` call (`WAL.AppendEntries`), applies the WAL sync policy once for the whole group, inserts the entries into the active memtable in sequence order, and wakes the followers with their result. Leadership then passes to the first writer that queued meanwhile. A write is therefore durable (under `always`) before it becomes visible, and a failed group fails every write in it. `MemTable.PutEntry` clones key/value slices. `always` syncs once per group before any write in it returns; `everysec` marks the active WAL dirty for background sync and syncs it during rotation or close; `never` does not request sync. Consequently, an acknowledged write under `everysec` or `never` can be lost after abrupt failure before its WAL is durable.
 
-When the active memtable reaches its configured byte count, the writer creates a new WAL/memtable, freezes the old memtable, appends the frozen table to `frozenMemtables`, and queues a flush. The size counts key and value bytes for the current unique entry per key; it does not include SSTable/WAL overhead.
+When the active memtable reaches its configured byte count after a group, the leader (the only goroutine on the write path) creates a new WAL/memtable, freezes the old memtable, appends the frozen table to `frozenMemtables`, and queues a flush. The size counts key and value bytes for the current unique entry per key; it does not include SSTable/WAL overhead.
 
 ## Read flow
 
@@ -71,7 +71,7 @@ After a successful flush, `requestCompactionLocked` queues work if the one-slot 
 ## Concurrency model and invariants
 
 - `DB.mu` protects engine fields and coordinates access to active/frozen state; memtables have independent `RWMutex` locks; each WAL serializes append/sync/replay/close with a mutex.
-- `queueMu` serializes write/rotation queue ordering. `rotationMu` and `rotationCond` coordinate rotations and waiting writers.
+- `writeMu` guards only the write-group queue (`pending`, `leading`, `writesClosed`) and is never held during I/O. Exactly one leader runs the write path (sequence assignment, WAL append and sync, memtable insert, rotation) at a time. `Close` sets `writesClosed`, waits on `writeCond` until no leader is running, and only then stops the workers and closes WALs, so it cannot interleave with a rotation.
 - `manifestMu` serializes manifest persistence and installation. Readers do not hold it during I/O; they snapshot under `db.mu` and pin referenced SSTable IDs. Compaction waits for pinned readers before deleting replaced files.
 - One flush worker and one compaction worker serialize their respective background work. The WAL syncer has its own mutex and periodic goroutine under `everysec`.
 
@@ -84,7 +84,7 @@ Correctness constraints to preserve when changing these paths:
 5. Lock ordering must be consistent across write/rotation/close and manifest/read/flush/compaction paths.
 6. WAL recovery follows the manifest boundary, never SSTable numeric IDs. The boundary may advance only over WAL IDs whose data is represented by installed tables.
 
-**Confirmed deadlock risk:** the rotation path holds `rotationMu`, then later reacquires `queueMu`; `DB.Close` acquires `queueMu` and then waits for `rotationMu`. An interleaving can deadlock. Existing tests do not cover close during rotation.
+**Resolved deadlock:** previously the rotation path held `rotationMu` and then reacquired `queueMu`, while `DB.Close` held `queueMu` and waited for `rotationMu`. Write groups removed both locks; `TestCloseDuringRotationsDoesNotDeadlock` reproduces the old deadlock and passes with the new path.
 
 ## Known limitations and open questions
 
@@ -95,5 +95,5 @@ Correctness constraints to preserve when changing these paths:
 - **Confirmed:** protocol `RANGE` is a stub; there is no ordered scan API in the engine.
 - **Not implemented:** replication, consensus, multi-process coordination, snapshots, and distributed durability.
 - **Unverified:** complete crash consistency for each partial SSTable write, manifest update, rename, and deletion point. Tests currently cover orderly close/reopen and selected flush failures, not systematic power-loss fault injection.
-- **Unverified:** race freedom under all supported operation interleavings. Existing concurrency tests cover selected put/get/freeze and put/delete workloads; they do not cover close/rotation deadlock or run every test under the race detector.
+- **Unverified:** race freedom under all supported operation interleavings. Existing concurrency tests cover selected put/get/freeze and put/delete workloads; close during rotation is covered by `TestCloseDuringRotationsDoesNotDeadlock`.
 - **Confirmed:** recovery fails if a manifest-referenced SSTable is missing or undecodable, and deletes unreferenced SSTables and WALs below the boundary. Recovery decodes every manifest table in full, so a block whose CRC does not match fails `Open`.

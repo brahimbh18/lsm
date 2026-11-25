@@ -4,7 +4,17 @@ import (
 	"time"
 
 	"lsm/internal/memtable"
+	"lsm/internal/wal"
 )
+
+// writeRequest is one Put or Delete waiting to be committed by a write group.
+type writeRequest struct {
+	entry memtable.Entry
+	err   error
+	// wake receives true when this request's goroutine must lead the next
+	// group, or false once another leader has committed the request.
+	wake chan bool
+}
 
 func (db *DB) setWriteError(err error) error {
 	db.mu.Lock()
@@ -46,66 +56,143 @@ func (db *DB) Delete(key []byte) error {
 	return db.write(key, nil, true)
 }
 
+// write commits one entry using leader/follower group commit. Writers queue
+// their requests; one writer at a time is the leader. The leader takes every
+// queued request (its own included), assigns their sequence numbers, appends
+// them to the WAL in one write, syncs once for the whole group, inserts them
+// into the memtable in sequence order, and wakes the followers. Leadership
+// then passes to the first writer that queued meanwhile. Under
+// SyncPolicyAlways this turns one fsync per write into one fsync per group.
+//
+// Only the leader touches the WAL, memtable, and rotation, so no lock is held
+// across the write path, and Close waits for the current leader to finish.
 func (db *DB) write(key, value []byte, tombstone bool) error {
-	for {
-		db.queueMu.Lock()
-		db.mu.Lock()
-		if !db.rotating {
-			break
+	request := &writeRequest{
+		entry: memtable.Entry{Key: key, Value: value, Tombstone: tombstone},
+		wake:  make(chan bool, 1),
+	}
+	db.writeMu.Lock()
+	if db.writesClosed {
+		db.writeMu.Unlock()
+		return ErrClosed
+	}
+	db.pending = append(db.pending, request)
+	lead := !db.leading
+	db.leading = true
+	db.writeMu.Unlock()
+
+	if !lead {
+		if lead = <-request.wake; !lead {
+			return request.err
 		}
-		db.mu.Unlock()
-		db.queueMu.Unlock()
-		db.mu.Lock()
-		for db.rotating {
-			db.rotationCond.Wait()
-		}
-		db.mu.Unlock()
 	}
 
-	if err := db.checkWritableLocked(); err != nil {
-		db.mu.Unlock()
-		db.queueMu.Unlock()
-		return err
+	db.writeMu.Lock()
+	group := db.pending
+	db.pending = nil
+	db.writeMu.Unlock()
+
+	rotateErr := db.commitGroup(group, request)
+
+	db.writeMu.Lock()
+	if len(db.pending) > 0 {
+		db.pending[0].wake <- true
+	} else {
+		db.leading = false
+		db.writeCond.Broadcast()
 	}
-	db.lastSequence++
-	sequence := db.lastSequence
+	db.writeMu.Unlock()
+
+	if request.err != nil {
+		return request.err
+	}
+	return rotateErr
+}
+
+// commitGroup makes a group of writes durable and visible, completes every
+// request in it, and rotates the memtable if it is full. It returns only a
+// rotation error, which goes to the leader, as it previously went to the
+// writer that filled the memtable.
+func (db *DB) commitGroup(group []*writeRequest, leader *writeRequest) error {
+	finish := func(err error) {
+		for _, request := range group {
+			request.err = err
+			if request != leader {
+				request.wake <- false
+			}
+		}
+	}
+
+	db.mu.Lock()
+	err := db.checkWritableLocked()
+	if err == nil && ^uint64(0)-db.lastSequence < uint64(len(group)) {
+		err = ErrSequenceOverflow
+	}
+	if err != nil {
+		db.mu.Unlock()
+		finish(err)
+		return nil
+	}
+	entries := make([]memtable.Entry, len(group))
+	for index, request := range group {
+		db.lastSequence++
+		request.entry.Seq = db.lastSequence
+		entries[index] = request.entry
+	}
 	active := db.active
 	db.mu.Unlock()
 
-	entry := memtable.Entry{Key: key, Value: value, Seq: sequence, Tombstone: tombstone}
-	appendEntry := active.wal.AppendEntry
-	if db.appendEntryHook != nil {
-		appendEntry = func(entry memtable.Entry) error {
-			return db.appendEntryHook(active.wal, entry)
-		}
-	}
-	if err := appendEntry(entry); err != nil {
-		db.queueMu.Unlock()
-		return db.setWriteError(err)
-	}
-	if err := db.walSyncer.AfterAppend(active.wal); err != nil {
-		db.queueMu.Unlock()
-		return db.setWriteError(err)
-	}
-	if err := active.table.PutEntry(entry); err != nil {
-		db.queueMu.Unlock()
-		return db.setWriteError(err)
-	}
-	db.log(2, "[WRITE] key=%s wal=%s", key, active.wal.Path())
-	db.mu.Lock()
-	db.stats.RecordsWritten++
-	db.stats.BytesWritten += int64(len(key) + len(value))
-	full := active.table.IsFull()
-	nextID := db.nextMemtableID
-	if full {
-		db.rotationMu.Lock()
-		db.rotating = true
-	}
-	db.mu.Unlock()
-	db.queueMu.Unlock()
-	if !full {
+	// WAL append, then one sync for the group, then memtable visibility.
+	if err := db.appendToWAL(active.wal, entries); err != nil {
+		finish(db.setWriteError(err))
 		return nil
 	}
+	if err := db.walSyncer.AfterAppend(active.wal); err != nil {
+		finish(db.setWriteError(err))
+		return nil
+	}
+	var bytesWritten int64
+	for _, entry := range entries {
+		if err := active.table.PutEntry(entry); err != nil {
+			finish(db.setWriteError(err))
+			return nil
+		}
+		bytesWritten += int64(len(entry.Key) + len(entry.Value))
+		db.log(2, "[WRITE] key=%s seq=%d wal=%s", entry.Key, entry.Seq, active.wal.Path())
+	}
+	db.mu.Lock()
+	db.stats.RecordsWritten += len(entries)
+	db.stats.BytesWritten += bytesWritten
+	db.stats.WriteGroups++
+	db.mu.Unlock()
+	finish(nil)
+
+	if !active.table.IsFull() {
+		return nil
+	}
+	return db.rotate(active)
+}
+
+func (db *DB) appendToWAL(log *wal.WAL, entries []memtable.Entry) error {
+	if db.appendEntryHook == nil {
+		return log.AppendEntries(entries)
+	}
+	for _, entry := range entries {
+		if err := db.appendEntryHook(log, entry); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// rotate freezes the full active memtable, installs a new memtable and WAL,
+// and queues the frozen one for flushing. Only the write-group leader calls
+// it, so no other write can run meanwhile. Queueing blocks while the flush
+// queue is full, which applies backpressure to writers.
+func (db *DB) rotate(active *memTableState) error {
+	db.mu.RLock()
+	nextID := db.nextMemtableID
+	db.mu.RUnlock()
 
 	newActive, err := db.createState(nextID, nil)
 	if err == nil {
@@ -115,15 +202,9 @@ func (db *DB) write(key, value []byte, tombstone bool) error {
 		if newActive != nil && newActive.wal != nil {
 			_ = newActive.wal.Close()
 		}
-		db.mu.Lock()
-		db.rotating = false
-		db.rotationCond.Broadcast()
-		db.mu.Unlock()
-		db.rotationMu.Unlock()
 		return db.setWriteError(err)
 	}
 
-	db.queueMu.Lock()
 	db.mu.Lock()
 	active.table.Freeze()
 	frozen := &flushTask{state: active}
@@ -149,12 +230,5 @@ func (db *DB) write(key, value []byte, tombstone bool) error {
 		db.mu.Unlock()
 		db.log(1, "[WRITE] flush queue wait=%s memtable=%d", enqueueDuration, frozen.state.id)
 	}
-	db.queueMu.Unlock()
-
-	db.mu.Lock()
-	db.rotating = false
-	db.rotationCond.Broadcast()
-	db.mu.Unlock()
-	db.rotationMu.Unlock()
 	return nil
 }

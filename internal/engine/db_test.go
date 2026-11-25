@@ -1540,3 +1540,168 @@ func TestSortNewestFirst(t *testing.T) {
 		t.Fatalf("search order = %v, want [%s]", got, want)
 	}
 }
+
+// slowFirstSyncer delays the first group's sync so other writers queue up
+// behind the leader, and counts how many groups were synced.
+type slowFirstSyncer struct {
+	walSyncer
+	syncs atomic.Int32
+}
+
+func (s *slowFirstSyncer) AfterAppend(log *wal.WAL) error {
+	if s.syncs.Add(1) == 1 {
+		time.Sleep(50 * time.Millisecond)
+	}
+	return s.walSyncer.AfterAppend(log)
+}
+
+func TestConcurrentWritesShareOneSyncPerGroup(t *testing.T) {
+	db, err := Open(Options{DataDir: t.TempDir(), SyncPolicy: SyncPolicyAlways})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	syncer := &slowFirstSyncer{walSyncer: db.walSyncer}
+	db.walSyncer = syncer
+
+	const writers = 200
+	var wait sync.WaitGroup
+	for index := range writers {
+		wait.Add(1)
+		go func() {
+			defer wait.Done()
+			if err := db.Put(fmt.Appendf(nil, "key-%03d", index), []byte("value")); err != nil {
+				t.Errorf("Put(%d) error = %v", index, err)
+			}
+		}()
+	}
+	wait.Wait()
+	if syncs := syncer.syncs.Load(); syncs >= writers/2 {
+		t.Fatalf("%d writes used %d syncs; want them grouped", writers, syncs)
+	} else {
+		t.Logf("%d writes committed in %d groups", writers, syncs)
+	}
+	for index := range writers {
+		if value, ok := get(t, db, fmt.Appendf(nil, "key-%03d", index)); !ok || string(value) != "value" {
+			t.Fatalf("Get(key-%03d) = %q, %v", index, value, ok)
+		}
+	}
+}
+
+func TestConcurrentWritesToOneKeyKeepNewestSequence(t *testing.T) {
+	db, err := Open(Options{DataDir: t.TempDir()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	var wait sync.WaitGroup
+	for index := range 300 {
+		wait.Add(1)
+		go func() {
+			defer wait.Done()
+			if err := db.Put([]byte("key"), fmt.Appendf(nil, "%d", index)); err != nil {
+				t.Errorf("Put() error = %v", err)
+			}
+		}()
+	}
+	wait.Wait()
+	entry, ok := db.active.table.Lookup([]byte("key"))
+	db.mu.RLock()
+	last := db.lastSequence
+	db.mu.RUnlock()
+	if !ok || entry.Seq != last {
+		t.Fatalf("memtable holds seq %d, want the newest sequence %d", entry.Seq, last)
+	}
+}
+
+// Before write groups, Close took queueMu then rotationMu while a rotating
+// writer held rotationMu and waited for queueMu, which could deadlock.
+func TestCloseDuringRotationsDoesNotDeadlock(t *testing.T) {
+	for attempt := range 20 {
+		db, err := Open(Options{DataDir: t.TempDir(), MemTableMaxSize: 64})
+		if err != nil {
+			t.Fatal(err)
+		}
+		stop := make(chan struct{})
+		var wait sync.WaitGroup
+		for writer := range 8 {
+			wait.Add(1)
+			go func() {
+				defer wait.Done()
+				for index := 0; ; index++ {
+					select {
+					case <-stop:
+						return
+					default:
+					}
+					err := db.Put(fmt.Appendf(nil, "w%d-%d", writer, index), []byte("value-value"))
+					if errors.Is(err, ErrClosed) {
+						return
+					}
+					if err != nil {
+						t.Errorf("Put() error = %v", err)
+						return
+					}
+				}
+			}()
+		}
+		time.Sleep(time.Duration(attempt%5) * time.Millisecond)
+		closed := make(chan error, 1)
+		go func() { closed <- db.Close() }()
+		select {
+		case err := <-closed:
+			if err != nil {
+				t.Fatalf("Close() error = %v", err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatalf("attempt %d: Close() deadlocked with concurrent rotations", attempt)
+		}
+		close(stop)
+		wait.Wait()
+		if err := db.Put([]byte("after"), []byte("close")); !errors.Is(err, ErrClosed) {
+			t.Fatalf("Put() after Close error = %v, want %v", err, ErrClosed)
+		}
+	}
+}
+
+func TestFailedGroupFailsEveryWriteInIt(t *testing.T) {
+	db, err := Open(Options{DataDir: t.TempDir()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	injected := errors.New("injected append failure")
+	release := make(chan struct{})
+	var calls atomic.Int32
+	db.appendEntryHook = func(*wal.WAL, memtable.Entry) error {
+		if calls.Add(1) == 1 {
+			<-release // hold the first group so the rest queue into the second
+			return nil
+		}
+		return injected
+	}
+	first := make(chan error, 1)
+	go func() { first <- db.Put([]byte("first"), []byte("value")) }()
+	for calls.Load() == 0 {
+		time.Sleep(time.Millisecond)
+	}
+	results := make(chan error, 10)
+	for index := range 10 {
+		go func() { results <- db.Put(fmt.Appendf(nil, "queued-%d", index), []byte("value")) }()
+	}
+	time.Sleep(20 * time.Millisecond)
+	close(release)
+	if err := <-first; err != nil {
+		t.Fatalf("first Put() error = %v", err)
+	}
+	for range 10 {
+		if err := <-results; !errors.Is(err, injected) {
+			t.Fatalf("queued Put() error = %v, want %v", err, injected)
+		}
+	}
+	for index := range 10 {
+		if _, ok := get(t, db, fmt.Appendf(nil, "queued-%d", index)); ok {
+			t.Fatalf("failed write queued-%d became visible", index)
+		}
+	}
+}

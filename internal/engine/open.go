@@ -125,7 +125,7 @@ func Open(options Options) (*DB, error) {
 		return nil, err
 	}
 	db.flushCond = sync.NewCond(&db.mu)
-	db.rotationCond = sync.NewCond(&db.mu)
+	db.writeCond = sync.NewCond(&db.writeMu)
 	db.tableRefsCond = sync.NewCond(&db.mu)
 	if db.manifest.MinLiveWALID >= nextID {
 		if db.manifest.MinLiveWALID == ^uint64(0) {

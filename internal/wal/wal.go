@@ -69,6 +69,34 @@ func (w *WAL) AppendEntry(entry memtable.Entry) error {
 	return nil
 }
 
+// AppendEntries encodes all entries and appends them with a single write.
+// If the write fails part-way, the earlier records may be on disk; replay
+// keeps complete records and truncates a torn last one.
+func (w *WAL) AppendEntries(entries []memtable.Entry) error {
+	size := 0
+	for _, entry := range entries {
+		if entry.Tombstone && len(entry.Value) != 0 {
+			return ErrCorruptRecord
+		}
+		size += headerSize + len(entry.Key) + len(entry.Value) + checksumSize
+	}
+	records := make([]byte, 0, size)
+	for _, entry := range entries {
+		records = appendRecord(records, entry)
+	}
+
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	n, err := w.file.Write(records)
+	if err != nil {
+		return err
+	}
+	if n != len(records) {
+		return io.ErrShortWrite
+	}
+	return nil
+}
+
 func (w *WAL) Sync() error {
 	w.mu.Lock()
 	defer w.mu.Unlock()
