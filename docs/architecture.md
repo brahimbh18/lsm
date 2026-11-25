@@ -37,7 +37,7 @@ When the active memtable reaches its configured byte count, the writer creates a
 
 `DB.Get` briefly takes `db.mu` to capture the active memtable, frozen memtable pointers, and manifest table metadata as one snapshot. It pins each table ID in that snapshot, releases the lock, then scans all captured layers and selects the matching entry with the greatest sequence. A newest tombstone returns not-found. It releases table pins when finished. For each SSTable whose manifest key range covers the key, it opens the file through `Storage.OpenTable`, which reads the footer and index, and reads at most one block.
 
-**Current limitation:** SSTable read or decode errors are logged and skipped by `DB.Get`, which can report not-found or an older value instead of a storage error. The public `Get` signature cannot return an error.
+If a table whose key range covers the key fails to open or read (for example a block checksum mismatch), `Get` returns the error with no value instead of skipping that table: the damaged table might hold the newest version, so any answer could be stale. The RESP server replies `-ERR internal storage error` for `GET`, `MGET`, `EXISTS`, and `DEL` when a read fails.
 
 ## Flush flow
 
@@ -80,7 +80,6 @@ Correctness constraints to preserve when changing these paths:
 ## Known limitations and open questions
 
 - **Confirmed:** point lookups read one block per candidate table but re-read the index on each `Get` (no table cache), and no Bloom filter is used.
-- **Confirmed:** `DB.Get` cannot distinguish missing keys from storage read/decode errors because errors are logged and skipped.
 - **Confirmed:** startup replays eligible WALs into a single active memtable without enforcing its configured threshold.
 - **Assumption:** durability of creates, renames, and their ordering relies on `fsync` of the containing directory, as on Linux ext4/xfs. Platforms where directory fsync is a no-op are not covered.
 - **Confirmed:** the RESP server does not track connection goroutines or wait for them when `Serve` returns. The command's listener shutdown therefore does not itself guarantee in-flight requests are drained before deferred DB close.
@@ -89,4 +88,3 @@ Correctness constraints to preserve when changing these paths:
 - **Unverified:** complete crash consistency for each partial SSTable write, manifest update, rename, and deletion point. Tests currently cover orderly close/reopen and selected flush failures, not systematic power-loss fault injection.
 - **Unverified:** race freedom under all supported operation interleavings. Existing concurrency tests cover selected put/get/freeze and put/delete workloads; they do not cover close/rotation deadlock or run every test under the race detector.
 - **Confirmed:** recovery fails if a manifest-referenced SSTable is missing or undecodable, and deletes unreferenced SSTables and WALs below the boundary. Recovery decodes every manifest table in full, so a block whose CRC does not match fails `Open`.
-- **Open design question:** what public read behavior should expose storage corruption, given `Get` currently returns only `(value, found)`.

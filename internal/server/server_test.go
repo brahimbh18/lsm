@@ -3,6 +3,7 @@ package server
 import (
 	"bufio"
 	"bytes"
+	"errors"
 	"net"
 	"testing"
 	"time"
@@ -89,5 +90,38 @@ func TestProtocolErrorClosesConnection(t *testing.T) {
 	_ = conn.SetReadDeadline(time.Now().Add(time.Second))
 	if _, err := reader.ReadByte(); err == nil {
 		t.Fatal("connection remained open")
+	}
+}
+
+// failingReadStore is a Store whose reads fail, as when a table is corrupt.
+type failingReadStore struct {
+	deletes int
+}
+
+func (s *failingReadStore) Put(key, value []byte) error { return nil }
+func (s *failingReadStore) Delete(key []byte) error {
+	s.deletes++
+	return nil
+}
+func (s *failingReadStore) Get(key []byte) ([]byte, bool, error) {
+	return nil, false, errors.New("SSTable checksum mismatch")
+}
+
+func TestReadErrorsReturnRESPErrorNotNil(t *testing.T) {
+	store := &failingReadStore{}
+	server := New(store, Config{})
+	want := []byte("-ERR internal storage error\r\n")
+	for _, cmd := range []protocol.Command{
+		{Name: []byte("GET"), Args: [][]byte{[]byte("k")}},
+		{Name: []byte("MGET"), Args: [][]byte{[]byte("k"), []byte("j")}},
+		{Name: []byte("EXISTS"), Args: [][]byte{[]byte("k")}},
+		{Name: []byte("DEL"), Args: [][]byte{[]byte("k")}},
+	} {
+		if got, _ := server.dispatch(cmd, nil); !bytes.Equal(got, want) {
+			t.Errorf("%s reply = %q, want %q", cmd.Name, got, want)
+		}
+	}
+	if store.deletes != 0 {
+		t.Fatalf("DEL deleted %d keys after a failed read", store.deletes)
 	}
 }

@@ -582,7 +582,12 @@ func (db *DB) write(key, value []byte, tombstone bool) error {
 	return nil
 }
 
-func (db *DB) Get(key []byte) ([]byte, bool) {
+// Get returns the newest value for key. found is false when the key does not
+// exist or its newest version is a tombstone. A non-nil error means a table
+// that could hold the key failed to open or read (for example a checksum
+// mismatch); the answer is then unknown, because that table might hold the
+// newest version, so no value is returned.
+func (db *DB) Get(key []byte) (value []byte, found bool, err error) {
 	db.mu.Lock()
 	active := db.active.table
 	frozen := make([]*memtable.MemTable, 0, len(db.frozenMemtables))
@@ -597,7 +602,6 @@ func (db *DB) Get(key []byte) ([]byte, bool) {
 	defer db.releaseTableRefs(tables)
 
 	var newest memtable.Entry
-	found := false
 	if entry, ok := active.Lookup(key); ok {
 		newest, found = entry, true
 	}
@@ -609,9 +613,9 @@ func (db *DB) Get(key []byte) ([]byte, bool) {
 	tableStore, ok := db.flushStorage.(compactableStorage)
 	if !ok {
 		if found && !newest.Tombstone {
-			return newest.Value, true
+			return newest.Value, true, nil
 		}
-		return nil, false
+		return nil, false, nil
 	}
 	for _, meta := range tables {
 		if len(meta.Smallest) > 0 && (bytes.Compare(key, meta.Smallest) < 0 || bytes.Compare(key, meta.Largest) > 0) {
@@ -620,22 +624,22 @@ func (db *DB) Get(key []byte) ([]byte, bool) {
 		table, err := tableStore.OpenTable(meta.ID)
 		if err != nil {
 			db.log(1, "[GET] OPEN table=%06d error=%v", meta.ID, err)
-			continue
+			return nil, false, fmt.Errorf("open SSTable %06d: %w", meta.ID, err)
 		}
 		entry, ok, err := table.Get(key)
 		_ = table.Close()
 		if err != nil {
 			db.log(1, "[GET] READ table=%06d error=%v", meta.ID, err)
-			continue
+			return nil, false, fmt.Errorf("read SSTable %06d: %w", meta.ID, err)
 		}
 		if ok && (!found || entry.Seq > newest.Seq) {
 			newest, found = entry, true
 		}
 	}
 	if found && !newest.Tombstone {
-		return newest.Value, true
+		return newest.Value, true, nil
 	}
-	return nil, false
+	return nil, false, nil
 }
 
 func (db *DB) releaseTableRefs(tables []storage.TableMeta) {

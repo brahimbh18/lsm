@@ -118,7 +118,7 @@ func TestLargeWorkload(t *testing.T) {
 	for _, query := range queries {
 		key, want := workloadEntry(query.index)
 		queryStart := time.Now()
-		value, ok := db.Get(key)
+		value, ok := get(t, db, key)
 		latency := time.Since(queryStart)
 		latencies = append(latencies, latency)
 		if ok {

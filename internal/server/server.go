@@ -12,7 +12,7 @@ import (
 
 type Store interface {
 	Put(key, value []byte) error
-	Get(key []byte) ([]byte, bool)
+	Get(key []byte) ([]byte, bool, error)
 	Delete(key []byte) error
 }
 
@@ -146,7 +146,10 @@ func (s *Server) dispatch(cmd protocol.Command, out []byte) ([]byte, bool) {
 		if len(cmd.Args) != 1 {
 			return wrongArgs(out, name), false
 		}
-		value, ok := s.store.Get(cmd.Args[0])
+		value, ok, err := s.store.Get(cmd.Args[0])
+		if err != nil {
+			return storeError(out, err), false
+		}
 		if !ok {
 			return protocol.NullBulk(out), false
 		}
@@ -157,7 +160,11 @@ func (s *Server) dispatch(cmd protocol.Command, out []byte) ([]byte, bool) {
 		}
 		var count int64
 		for _, key := range cmd.Args {
-			if _, ok := s.store.Get(key); !ok {
+			_, ok, err := s.store.Get(key)
+			if err != nil {
+				return storeError(out, err), false
+			}
+			if !ok {
 				continue
 			}
 			if err := s.store.Delete(key); err != nil {
@@ -172,7 +179,11 @@ func (s *Server) dispatch(cmd protocol.Command, out []byte) ([]byte, bool) {
 		}
 		var count int64
 		for _, key := range cmd.Args {
-			if _, ok := s.store.Get(key); ok {
+			_, ok, err := s.store.Get(key)
+			if err != nil {
+				return storeError(out, err), false
+			}
+			if ok {
 				count++
 			}
 		}
@@ -183,7 +194,10 @@ func (s *Server) dispatch(cmd protocol.Command, out []byte) ([]byte, bool) {
 		}
 		elements := make([][]byte, 0, len(cmd.Args))
 		for _, key := range cmd.Args {
-			value, ok := s.store.Get(key)
+			value, ok, err := s.store.Get(key)
+			if err != nil {
+				return storeError(out, err), false
+			}
 			if ok {
 				elements = append(elements, protocol.Bulk(nil, value))
 			} else {

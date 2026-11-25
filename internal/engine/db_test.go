@@ -19,6 +19,17 @@ import (
 	"lsm/internal/wal"
 )
 
+// get calls db.Get and reports any read error. It uses t.Errorf, not
+// t.Fatalf, so it is safe to call from goroutines.
+func get(t *testing.T, db *DB, key []byte) ([]byte, bool) {
+	t.Helper()
+	value, ok, err := db.Get(key)
+	if err != nil {
+		t.Errorf("Get(%q) error = %v", key, err)
+	}
+	return value, ok
+}
+
 func testOptions(directory string) Options {
 	return Options{
 		DataDir:         directory,
@@ -99,7 +110,7 @@ func TestPutFlushesFrozenMemTable(t *testing.T) {
 	if manifest.MinLiveWALID != 2 {
 		t.Fatalf("minimum live WAL ID = %d, want 2", manifest.MinLiveWALID)
 	}
-	if got, ok := db.Get([]byte("key")); !ok || !bytes.Equal(got, []byte("value!!!")) {
+	if got, ok := get(t, db, []byte("key")); !ok || !bytes.Equal(got, []byte("value!!!")) {
 		t.Fatalf("flushed key = %q, found=%v", got, ok)
 	}
 	if err := db.Close(); err != nil {
@@ -221,7 +232,7 @@ func TestOpenPreservesExistingData(t *testing.T) {
 	}
 
 	// Verify existing key-value is recovered
-	got, ok := db2.Get(key)
+	got, ok := get(t, db2, key)
 	if !ok {
 		t.Fatalf("key %q was not recovered", key)
 	}
@@ -236,7 +247,7 @@ func TestOpenPreservesExistingData(t *testing.T) {
 		t.Fatalf("second Put() error = %v", err)
 	}
 
-	gotNew, ok := db2.Get(newKey)
+	gotNew, ok := get(t, db2, newKey)
 	if !ok {
 		t.Fatalf("new key %q was not recovered", newKey)
 	}
@@ -382,7 +393,7 @@ func TestConcurrentRotationsRemainReadable(t *testing.T) {
 	}
 	for i := 0; i < writes; i++ {
 		key := []byte(fmt.Sprintf("key-%03d", i))
-		if value, ok := db.Get(key); !ok || !bytes.Equal(value, []byte("value")) {
+		if value, ok := get(t, db, key); !ok || !bytes.Equal(value, []byte("value")) {
 			t.Fatalf("Get(%q) = %q, %v", key, value, ok)
 		}
 	}
@@ -449,7 +460,7 @@ func TestGetReadsPersistedSSTablesAfterReopen(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer db.Close()
-	got, ok := db.Get([]byte("persisted"))
+	got, ok := get(t, db, []byte("persisted"))
 	if !ok || !bytes.Equal(got, []byte("value")) {
 		t.Fatalf("persisted Get() = %q, found=%v", got, ok)
 	}
@@ -503,10 +514,10 @@ func TestRecoveryUsesManifestWALBoundaryNotSSTableIDs(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer db.Close()
-	if value, ok := db.Get([]byte("wal-key")); !ok || !bytes.Equal(value, []byte("wal-value")) {
+	if value, ok := get(t, db, []byte("wal-key")); !ok || !bytes.Equal(value, []byte("wal-value")) {
 		t.Fatalf("WAL with colliding SSTable ID: value=%q found=%v", value, ok)
 	}
-	if value, ok := db.Get([]byte("table-key")); !ok || !bytes.Equal(value, []byte("table-value")) {
+	if value, ok := get(t, db, []byte("table-key")); !ok || !bytes.Equal(value, []byte("table-value")) {
 		t.Fatalf("manifest SSTable: value=%q found=%v", value, ok)
 	}
 }
@@ -556,7 +567,7 @@ func TestLegacyWALReplayCannotMaskNewerSSTableVersion(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer db.Close()
-	if value, ok := db.Get([]byte("key")); !ok || !bytes.Equal(value, []byte("new")) {
+	if value, ok := get(t, db, []byte("key")); !ok || !bytes.Equal(value, []byte("new")) {
 		t.Fatalf("legacy replay Get() = %q, found=%v; want newest SSTable value", value, ok)
 	}
 }
@@ -599,7 +610,7 @@ func TestCompactionDoesNotBlockSnapshotReadsOrDeletePinnedInputs(t *testing.T) {
 		ok    bool
 	}, 1)
 	go func() {
-		value, ok := db.Get([]byte("k"))
+		value, ok := get(t, db, []byte("k"))
 		getDone <- struct {
 			value []byte
 			ok    bool
@@ -799,20 +810,20 @@ func TestGetPrefersNewestVisibleMemTable(t *testing.T) {
 	db.active.table.PutEntry(memtable.Entry{Key: []byte("key"), Value: []byte("active"), Seq: 4})
 	db.mu.Unlock()
 
-	got, ok := db.Get([]byte("key"))
+	got, ok := get(t, db, []byte("key"))
 	if !ok || !bytes.Equal(got, []byte("active")) {
 		t.Fatalf("active Get() = %q, found=%v, want active value", got, ok)
 	}
-	if got, ok := db.Get([]byte("older-only")); !ok || !bytes.Equal(got, []byte("older")) {
+	if got, ok := get(t, db, []byte("older-only")); !ok || !bytes.Equal(got, []byte("older")) {
 		t.Fatalf("older immutable Get() = %q, found=%v", got, ok)
 	}
-	if got, ok := db.Get([]byte("newer-only")); !ok || !bytes.Equal(got, []byte("newer")) {
+	if got, ok := get(t, db, []byte("newer-only")); !ok || !bytes.Equal(got, []byte("newer")) {
 		t.Fatalf("newer immutable Get() = %q, found=%v", got, ok)
 	}
-	if got, ok := db.Get([]byte("versioned")); !ok || !bytes.Equal(got, []byte("new-version")) {
+	if got, ok := get(t, db, []byte("versioned")); !ok || !bytes.Equal(got, []byte("new-version")) {
 		t.Fatalf("newest immutable Get() = %q, found=%v", got, ok)
 	}
-	if got, ok := db.Get([]byte("missing")); ok || got != nil {
+	if got, ok := get(t, db, []byte("missing")); ok || got != nil {
 		t.Fatalf("missing Get() = %q, found=%v", got, ok)
 	}
 }
@@ -830,7 +841,7 @@ func TestDeleteSemantics(t *testing.T) {
 	if err := db.Delete([]byte("key")); err != nil {
 		t.Fatal(err)
 	}
-	if value, ok := db.Get([]byte("key")); ok || value != nil {
+	if value, ok := get(t, db, []byte("key")); ok || value != nil {
 		t.Fatalf("deleted key = %q, found=%v", value, ok)
 	}
 	if err := db.Delete([]byte("missing")); err != nil {
@@ -839,7 +850,7 @@ func TestDeleteSemantics(t *testing.T) {
 	if err := db.Put([]byte("key"), []byte{}); err != nil {
 		t.Fatal(err)
 	}
-	if value, ok := db.Get([]byte("key")); !ok || value == nil || len(value) != 0 {
+	if value, ok := get(t, db, []byte("key")); !ok || value == nil || len(value) != 0 {
 		t.Fatalf("empty value = %q, found=%v", value, ok)
 	}
 }
@@ -860,7 +871,7 @@ func TestDeleteTombstoneBlocksOlderMemTables(t *testing.T) {
 	_ = db.active.table.PutEntry(memtable.Entry{Key: []byte("key"), Seq: 2, Tombstone: true})
 	db.mu.Unlock()
 
-	if value, ok := db.Get([]byte("key")); ok || value != nil {
+	if value, ok := get(t, db, []byte("key")); ok || value != nil {
 		t.Fatalf("tombstoned key = %q, found=%v", value, ok)
 	}
 }
@@ -885,7 +896,7 @@ func TestDeleteSurvivesFlushAndRecovery(t *testing.T) {
 	if err := db.WaitForFlushes(); err != nil {
 		t.Fatal(err)
 	}
-	if value, ok := db.Get([]byte("key")); ok || value != nil {
+	if value, ok := get(t, db, []byte("key")); ok || value != nil {
 		t.Fatalf("flushed deleted key = %q, found=%v", value, ok)
 	}
 	if err := db.Close(); err != nil {
@@ -897,7 +908,7 @@ func TestDeleteSurvivesFlushAndRecovery(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer db.Close()
-	if value, ok := db.Get([]byte("key")); ok || value != nil {
+	if value, ok := get(t, db, []byte("key")); ok || value != nil {
 		t.Fatalf("recovered flushed deleted key = %q, found=%v", value, ok)
 	}
 }
@@ -925,7 +936,7 @@ func TestDeleteRecoveryFromWAL(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer db.Close()
-	if value, ok := db.Get([]byte("key")); ok || value != nil {
+	if value, ok := get(t, db, []byte("key")); ok || value != nil {
 		t.Fatalf("WAL-recovered deleted key = %q, found=%v", value, ok)
 	}
 }
@@ -954,7 +965,7 @@ func TestGetConcurrentWithPutsAndFreezes(t *testing.T) {
 	go func() {
 		defer wait.Done()
 		for i := 0; i < 500; i++ {
-			if value, ok := db.Get([]byte("key")); ok && !bytes.Equal(value, []byte("value")) {
+			if value, ok := get(t, db, []byte("key")); ok && !bytes.Equal(value, []byte("value")) {
 				t.Errorf("Get() = %q, want value", value)
 				return
 			}
@@ -964,7 +975,7 @@ func TestGetConcurrentWithPutsAndFreezes(t *testing.T) {
 	if err := db.WaitForFlushes(); err != nil {
 		t.Fatal(err)
 	}
-	if value, ok := db.Get([]byte("key")); !ok || !bytes.Equal(value, []byte("value")) {
+	if value, ok := get(t, db, []byte("key")); !ok || !bytes.Equal(value, []byte("value")) {
 		t.Fatalf("final Get() = %q, found=%v", value, ok)
 	}
 }
@@ -1040,11 +1051,11 @@ func TestRecoveryAfterTornWALTailKeepsLaterWrites(t *testing.T) {
 	}
 	defer db.Close()
 	for key, want := range map[string]string{"a": "1", "c": "3"} {
-		if value, ok := db.Get([]byte(key)); !ok || string(value) != want {
+		if value, ok := get(t, db, []byte(key)); !ok || string(value) != want {
 			t.Fatalf("Get(%q) = %q, %v; want %q, true", key, value, ok, want)
 		}
 	}
-	if _, ok := db.Get([]byte("b")); ok {
+	if _, ok := get(t, db, []byte("b")); ok {
 		t.Fatal("torn record b became visible")
 	}
 }
@@ -1099,7 +1110,7 @@ func TestOpenRemovesUnreferencedSSTables(t *testing.T) {
 	}
 	defer db.Close()
 	for index := 0; index < 5; index++ {
-		if value, ok := db.Get([]byte(fmt.Sprintf("key-%d", index))); !ok || string(value) != "value" {
+		if value, ok := get(t, db, []byte(fmt.Sprintf("key-%d", index))); !ok || string(value) != "value" {
 			t.Fatalf("Get(key-%d) = %q, %v", index, value, ok)
 		}
 	}
@@ -1139,7 +1150,7 @@ func TestOpenWithoutManifestSkipsPartialFirstFlush(t *testing.T) {
 		t.Fatalf("Open() with partial first flush error = %v", err)
 	}
 	defer db.Close()
-	if value, ok := db.Get([]byte("key")); !ok || string(value) != "value" {
+	if value, ok := get(t, db, []byte("key")); !ok || string(value) != "value" {
 		t.Fatalf("Get(key) = %q, %v; want value, true", value, ok)
 	}
 	manifest, err := storage.ReadManifest(filepath.Join(directory, "tables"))
@@ -1230,10 +1241,10 @@ func TestOpenRemovesWALsBelowManifestBoundary(t *testing.T) {
 	if _, err := os.Stat(stalePath); !os.IsNotExist(err) {
 		t.Fatalf("flushed WAL still exists (stat error %v)", err)
 	}
-	if _, ok := db.Get([]byte("stale")); ok {
+	if _, ok := get(t, db, []byte("stale")); ok {
 		t.Fatal("record from a WAL below the manifest boundary was replayed")
 	}
-	if value, ok := db.Get([]byte("key-0")); !ok || string(value) != "value" {
+	if value, ok := get(t, db, []byte("key-0")); !ok || string(value) != "value" {
 		t.Fatalf("Get(key-0) = %q, %v", value, ok)
 	}
 }
@@ -1360,7 +1371,7 @@ func TestCompactionKeepsOutputWhenManifestInstallFails(t *testing.T) {
 		t.Fatalf("Open() after failed compaction install error = %v", err)
 	}
 	defer db.Close()
-	if value, ok := db.Get([]byte("key")); !ok || string(value) != "value" {
+	if value, ok := get(t, db, []byte("key")); !ok || string(value) != "value" {
 		t.Fatalf("Get(key) = %q, %v", value, ok)
 	}
 }
@@ -1403,5 +1414,61 @@ func TestOpenFailsWhenManifestTableBlockIsCorrupt(t *testing.T) {
 			_ = db.Close()
 		}
 		t.Fatalf("Open() error = %v, want %v", err, sstable.ErrChecksumMismatch)
+	}
+}
+
+func TestGetReturnsErrorInsteadOfStaleValueWhenTableIsCorrupt(t *testing.T) {
+	directory := t.TempDir()
+	db, err := Open(testOptions(directory))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	// Each write fills the 10-byte memtable, so each becomes its own SSTable:
+	// k=old, k=new, z=other.
+	for _, write := range [][2]string{{"k", "old-value!"}, {"k", "new-value!"}, {"z", "other-val!"}} {
+		if err := db.Put([]byte(write[0]), []byte(write[1])); err != nil {
+			t.Fatal(err)
+		}
+		if err := db.WaitForFlushes(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if value, ok := get(t, db, []byte("k")); !ok || string(value) != "new-value!" {
+		t.Fatalf("Get(k) before corruption = %q, %v", value, ok)
+	}
+
+	// Find the table holding k=new-value! and flip a byte inside its value.
+	tablesDir := filepath.Join(directory, "tables")
+	db.mu.RLock()
+	tables := append([]storage.TableMeta(nil), db.manifest.Tables...)
+	db.mu.RUnlock()
+	corrupted := false
+	for _, meta := range tables {
+		path := filepath.Join(tablesDir, fmt.Sprintf("%06d.sst", meta.ID))
+		data, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if position := bytes.Index(data, []byte("new-value!")); position >= 0 {
+			data[position] ^= 0xff
+			if err := os.WriteFile(path, data, 0644); err != nil {
+				t.Fatal(err)
+			}
+			corrupted = true
+		}
+	}
+	if !corrupted {
+		t.Fatal("no table holds the newest version of k")
+	}
+
+	// Before: the damaged newest table was skipped and "old-value!" returned.
+	value, ok, err := db.Get([]byte("k"))
+	if !errors.Is(err, sstable.ErrChecksumMismatch) || ok || value != nil {
+		t.Fatalf("Get(k) = %q, %v, %v; want nil, false, %v", value, ok, err, sstable.ErrChecksumMismatch)
+	}
+	// Keys outside the damaged table's key range are unaffected.
+	if value, ok := get(t, db, []byte("z")); !ok || string(value) != "other-val!" {
+		t.Fatalf("Get(z) = %q, %v", value, ok)
 	}
 }
