@@ -7,7 +7,14 @@ This document records behavior found in the implementation. Paths are relative t
 - `cmd/lsm-server/main.go`: opens the engine and serves TCP, with WAL sync and address options.
 - `internal/server/server.go`: accepts connections, parses commands through `internal/protocol`, and invokes a `Store` interface. It handles a bounded number of connections with a semaphore. `RANGE` currently returns an empty array; it is not an implemented scan.
 - `internal/protocol/{parse,encode,types}.go`: RESP request parsing, response encoding, and limits.
-- `internal/engine/db.go`: sequences writes; manages active/frozen memtables, WALs, reads, flush and compaction workers, manifest state, and close.
+- `internal/engine/`: the `DB` engine, split by path:
+  - `db.go`: `DB` struct and shared types, stats, `WaitForFlushes`, `Close`.
+  - `open.go`: `Open`, recovery, leftover cleanup, WAL/SSTable file enumeration.
+  - `write.go`: `Put`/`Delete`, write sequencing, memtable rotation.
+  - `read.go`: `Get`, newest-first search order, SSTable pinning.
+  - `flush.go`: flush worker, memtable-to-SSTable flush, table metadata.
+  - `compaction.go`: compaction worker, level selection, install.
+  - `options.go`, `wal_syncer.go`, `errors.go`: options, WAL sync policies, errors.
 - `internal/memtable/memtable.go`: sorted in-memory entries; one latest entry per key in each table.
 - `internal/wal/{wal,codec,record}.go`: append, sync, replay, and record encoding.
 - `internal/storage/sstable/{builder,sstable}.go`: SSTable builder, blocks, index/footer encoding, validation, decoding, and maximum-sequence scan.
@@ -29,7 +36,7 @@ The `tables/MANIFEST` file is JSON containing a `Tables` list and `min_live_wal_
 
 ## Write flow
 
-`DB.Put` and `DB.Delete` call `DB.write` (`internal/engine/db.go`). It serializes writers with `queueMu`, checks closed/error/sequence-overflow state, increments `lastSequence`, appends to the active WAL, applies the selected WAL sync policy, then inserts into the active memtable. `MemTable.PutEntry` clones key/value slices. `always` syncs before the write returns; `everysec` marks the active WAL dirty for background sync and syncs it during rotation or close; `never` does not request sync. Consequently, an acknowledged write under `everysec` or `never` can be lost after abrupt failure before its WAL is durable.
+`DB.Put` and `DB.Delete` call `DB.write` (`internal/engine/write.go`). It serializes writers with `queueMu`, checks closed/error/sequence-overflow state, increments `lastSequence`, appends to the active WAL, applies the selected WAL sync policy, then inserts into the active memtable. `MemTable.PutEntry` clones key/value slices. `always` syncs before the write returns; `everysec` marks the active WAL dirty for background sync and syncs it during rotation or close; `never` does not request sync. Consequently, an acknowledged write under `everysec` or `never` can be lost after abrupt failure before its WAL is durable.
 
 When the active memtable reaches its configured byte count, the writer creates a new WAL/memtable, freezes the old memtable, appends the frozen table to `frozenMemtables`, and queues a flush. The size counts key and value bytes for the current unique entry per key; it does not include SSTable/WAL overhead.
 
