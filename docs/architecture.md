@@ -15,7 +15,7 @@ This document records behavior found in the implementation. Paths are relative t
   - `flush.go`: flush worker, memtable-to-SSTable flush, table metadata.
   - `compaction.go`: compaction worker, level selection, install.
   - `options.go`, `wal_syncer.go`, `errors.go`: options, WAL sync policies, errors.
-- `internal/memtable/memtable.go`: sorted in-memory entries; one latest entry per key in each table.
+- `internal/memtable/memtable.go`: skip list of in-memory entries sorted by key; one latest entry per key in each table.
 - `internal/wal/{wal,codec,record}.go`: append, sync, replay, and record encoding.
 - `internal/storage/sstable/{builder,sstable}.go`: SSTable builder, blocks, index/footer encoding, validation, decoding, and maximum-sequence scan.
 - `internal/storage/{storage,manifest}.go`: SSTable files and JSON manifest persistence.
@@ -26,7 +26,7 @@ This document records behavior found in the implementation. Paths are relative t
 
 Byte-level diagrams and annotated hex dumps of the WAL, SSTable, and MANIFEST formats are in [on-disk-format.md](on-disk-format.md).
 
-`memtable.Entry` carries byte-slice key/value, `Seq uint64`, and `Tombstone bool`. A `MemTable` keeps entries sorted by key and replaces the existing entry for that key. `MemTable.All` iterates entries in key order without copying, for flushing frozen tables. `DB.lastSequence` assigns increasing sequence numbers during writes and is restored from SSTables and replayed WALs.
+`memtable.Entry` carries byte-slice key/value, `Seq uint64`, and `Tombstone bool`. A `MemTable` is a skip list (up to 16 levels, 1-in-4 promotion) guarded by an `RWMutex`: inserts and lookups take O(log n) steps, and a write to an existing key replaces its entry. `MemTable.All` iterates entries in key order without copying, for flushing frozen tables. `DB.lastSequence` assigns increasing sequence numbers during writes and is restored from SSTables and replayed WALs.
 
 WAL records have a 16-byte big-endian header: key length (uint32), value length (uint32), and sequence (uint64), followed by key, value, and a 4-byte CRC-32. The high key-length bit marks a tombstone; tombstones have zero value length. WAL replay truncates an incomplete trailing record, rejects a complete record with a bad checksum, and rejects tombstones with a value. See `wal.encode`, `WAL.AppendEntry`, and `WAL.Replay`.
 
