@@ -54,13 +54,16 @@ func TestRESPCommandsAndPipeline(t *testing.T) {
 	input = append(input, command("SET", "foo", "bar")...)
 	input = append(input, command("GET", "foo")...)
 	input = append(input, command("GET", "missing")...)
-	input = append(input, command("DEL", "foo", "missing")...)
+	input = append(input, command("DEL", "foo")...)
+	input = append(input, command("DEL", "foo")...)
+	input = append(input, command("GET", "foo")...)
+	input = append(input, command("PING")...)
 	if _, err := conn.Write(input); err != nil {
 		t.Fatal(err)
 	}
 
 	reader := bufio.NewReader(conn)
-	for _, want := range []string{"+OK\r\n", "$3\r\n", "bar\r\n", "$-1\r\n", ":1\r\n"} {
+	for _, want := range []string{"+OK\r\n", "$3\r\n", "bar\r\n", "$-1\r\n", ":1\r\n", ":0\r\n", "$-1\r\n", "+PONG\r\n"} {
 		got, err := reader.ReadString('\n')
 		if err != nil {
 			t.Fatal(err)
@@ -113,8 +116,6 @@ func TestReadErrorsReturnRESPErrorNotNil(t *testing.T) {
 	want := []byte("-ERR internal storage error\r\n")
 	for _, cmd := range []protocol.Command{
 		{Name: []byte("GET"), Args: [][]byte{[]byte("k")}},
-		{Name: []byte("MGET"), Args: [][]byte{[]byte("k"), []byte("j")}},
-		{Name: []byte("EXISTS"), Args: [][]byte{[]byte("k")}},
 		{Name: []byte("DEL"), Args: [][]byte{[]byte("k")}},
 	} {
 		if got, _ := server.dispatch(cmd, nil); !bytes.Equal(got, want) {
@@ -123,5 +124,26 @@ func TestReadErrorsReturnRESPErrorNotNil(t *testing.T) {
 	}
 	if store.deletes != 0 {
 		t.Fatalf("DEL deleted %d keys after a failed read", store.deletes)
+	}
+}
+
+func TestOnlyBasicCommandsAreSupported(t *testing.T) {
+	server := New(&failingReadStore{}, Config{})
+	for _, name := range []string{"MSET", "MGET", "EXISTS", "RANGE", "QUIT", "CONFIG", "COMMAND"} {
+		got, _ := server.dispatch(protocol.Command{Name: []byte(name), Args: [][]byte{[]byte("k")}}, nil)
+		if want := "-ERR unknown command '" + name + "'\r\n"; string(got) != want {
+			t.Errorf("%s reply = %q, want %q", name, got, want)
+		}
+	}
+	for _, cmd := range []protocol.Command{
+		{Name: []byte("DEL"), Args: [][]byte{[]byte("a"), []byte("b")}},
+		{Name: []byte("SET"), Args: [][]byte{[]byte("k")}},
+		{Name: []byte("GET")},
+		{Name: []byte("PING"), Args: [][]byte{[]byte("x")}},
+	} {
+		got, _ := server.dispatch(cmd, nil)
+		if want := "-ERR wrong number of arguments for '" + string(cmd.Name) + "' command\r\n"; string(got) != want {
+			t.Errorf("%s reply = %q, want %q", cmd.Name, got, want)
+		}
 	}
 }

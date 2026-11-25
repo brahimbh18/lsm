@@ -15,8 +15,8 @@ The project maintains a clean separation between the storage engine internals an
               │        RESP2 Server       │
               │   (internal/server)       │
               │                           │
-              │ SET / GET / DEL / MGET    │
-              │ MSET / EXISTS / PING      │
+              │ SET / GET / DEL / PING    │
+              │                           │
               └─────────────┬─────────────┘
                             │
                             ▼
@@ -130,17 +130,22 @@ redis-cli -p 6380 SET foo hello
 redis-cli -p 6380 GET foo
 ```
 
-### Delete and multi-key commands
+### Delete a key
 
 ```bash
 redis-cli -p 6380 DEL foo
-redis-cli -p 6380 MSET a one b two
-redis-cli -p 6380 MGET a b missing
-redis-cli -p 6380 EXISTS a b missing
 ```
 
-Missing keys return `(nil)` and deleting a missing key does not increase the
-delete count.
+The server supports only these commands:
+
+| Command | Reply |
+|---|---|
+| `SET key value` | `OK`; overwrites an existing value |
+| `GET key` | the value, or `(nil)` if the key is missing |
+| `DEL key` | `1` if the key existed, `0` otherwise (one key per call) |
+| `PING` | `PONG` (health check) |
+
+Any other command replies `ERR unknown command`.
 
 ---
 

@@ -5,7 +5,7 @@ This document records behavior found in the implementation. Paths are relative t
 ## Components
 
 - `cmd/lsm-server/main.go`: opens the engine and serves TCP, with WAL sync and address options.
-- `internal/server/server.go`: accepts connections, parses commands through `internal/protocol`, and invokes a `Store` interface. It handles a bounded number of connections with a semaphore. `RANGE` currently returns an empty array; it is not an implemented scan.
+- `internal/server/server.go`: accepts connections, parses commands through `internal/protocol`, and invokes a `Store` interface. It handles a bounded number of connections with a semaphore. Supported commands are `SET key value`, `GET key`, `DEL key` (single key), and `PING`; any other command replies `ERR unknown command`.
 - `internal/protocol/{parse,encode,types}.go`: RESP request parsing, response encoding, and limits.
 - `internal/engine/`: the `DB` engine, split by path:
   - `db.go`: `DB` struct and shared types, stats, `WaitForFlushes`, `Close`.
@@ -46,7 +46,7 @@ When the active memtable reaches its configured byte count after a group, the le
 
 Stopping early is correct because layer order matches sequence order: flushes and compactions move data only from newer layers to older ones, and L1+ tables within a level do not overlap. Recovery preserves this by replaying only WAL records whose sequence is above the highest sequence in the manifest's SSTables (see Startup and recovery).
 
-If a table whose key range covers the key fails to open or read (for example a block checksum mismatch), `Get` returns the error with no value instead of skipping that table: the damaged table might hold the newest version, so any answer could be stale. The RESP server replies `-ERR internal storage error` for `GET`, `MGET`, `EXISTS`, and `DEL` when a read fails.
+If a table whose key range covers the key fails to open or read (for example a block checksum mismatch), `Get` returns the error with no value instead of skipping that table: the damaged table might hold the newest version, so any answer could be stale. The RESP server replies `-ERR internal storage error` for `GET` and `DEL` when a read fails.
 
 ## Flush flow
 
@@ -92,7 +92,7 @@ Correctness constraints to preserve when changing these paths:
 - **Confirmed:** startup replays eligible WALs into a single active memtable without enforcing its configured threshold.
 - **Assumption:** durability of creates, renames, and their ordering relies on `fsync` of the containing directory, as on Linux ext4/xfs. Platforms where directory fsync is a no-op are not covered.
 - **Confirmed:** the RESP server does not track connection goroutines or wait for them when `Serve` returns. The command's listener shutdown therefore does not itself guarantee in-flight requests are drained before deferred DB close.
-- **Confirmed:** protocol `RANGE` is a stub; there is no ordered scan API in the engine.
+- **Confirmed:** there is no ordered scan API in the engine.
 - **Not implemented:** replication, consensus, multi-process coordination, snapshots, and distributed durability.
 - **Unverified:** complete crash consistency for each partial SSTable write, manifest update, rename, and deletion point. Tests currently cover orderly close/reopen and selected flush failures, not systematic power-loss fault injection.
 - **Unverified:** race freedom under all supported operation interleavings. Existing concurrency tests cover selected put/get/freeze and put/delete workloads; close during rotation is covered by `TestCloseDuringRotationsDoesNotDeadlock`.
