@@ -104,6 +104,9 @@ func (db *DB) compactOneTriggeredLevel() (bool, error) {
 			next = append(next, meta)
 		}
 	}
+	// Tombstones may be dropped only when the output is the bottommost level:
+	// then no older version of a deleted key exists anywhere below it.
+	bottommost := !hasTablesBelow(tables, level+1)
 	selected, overlapping := compaction.SelectCompaction(level, source, next)
 	inputs := append(append([]compaction.SSTableMeta(nil), selected...), overlapping...)
 	if len(inputs) == 0 {
@@ -130,7 +133,7 @@ func (db *DB) compactOneTriggeredLevel() (bool, error) {
 		for _, table := range opened {
 			iterators = append(iterators, table.Iter())
 		}
-		return compaction.Merge(writer, iterators...)
+		return compaction.Merge(writer, bottommost, iterators...)
 	})
 	closeInputs()
 	if err != nil {
@@ -157,24 +160,25 @@ func (db *DB) compactOneTriggeredLevel() (bool, error) {
 			present[table.ID] = struct{}{}
 		}
 	}
-	if len(present) != len(inputIDs) {
+	if len(present) != len(inputIDs) || (bottommost && hasTablesBelow(current.Tables, level+1)) {
 		db.manifestMu.Unlock()
 		if err := tableStore.Delete(result.ID); err != nil {
 			return false, err
 		}
 		return false, nil
 	}
-	updated := storage.Manifest{
-		Tables:       make([]storage.TableMeta, 0, len(current.Tables)-len(inputs)+1),
-		MinLiveWALID: current.MinLiveWALID,
-		MaxSequence:  current.MaxSequence,
-	}
+	updated := current
+	updated.Tables = make([]storage.TableMeta, 0, len(current.Tables)-len(inputs)+1)
 	for _, table := range current.Tables {
 		if _, remove := inputIDs[table.ID]; !remove {
 			updated.Tables = append(updated.Tables, table)
 		}
 	}
-	updated.Tables = append(updated.Tables, mergedMeta)
+	// If dropping tombstones left nothing, install no output table at all.
+	emptyOutput := summary.Entries == 0
+	if !emptyOutput {
+		updated.Tables = append(updated.Tables, mergedMeta)
+	}
 	if err := writeManifest(db.tablesDir, updated); err != nil {
 		db.manifestMu.Unlock()
 		// Keep the output: if the rename succeeded but the directory sync
@@ -198,6 +202,11 @@ func (db *DB) compactOneTriggeredLevel() (bool, error) {
 			return false, err
 		}
 	}
+	if emptyOutput {
+		if err := tableStore.Delete(result.ID); err != nil {
+			return false, err
+		}
+	}
 	var inputBytes uint64
 	for _, input := range inputs {
 		inputBytes += input.Size
@@ -206,7 +215,17 @@ func (db *DB) compactOneTriggeredLevel() (bool, error) {
 	db.stats.Compactions++
 	db.stats.CompactionDuration += time.Since(start)
 	db.mu.Unlock()
-	db.log(1, "[COMPACTION] level=L%d inputs=%d input_bytes=%d output_bytes=%d output=%06d.sst duration=%s",
-		level, len(inputs), inputBytes, result.Size, result.ID, time.Since(start))
+	db.log(1, "[COMPACTION] level=L%d inputs=%d input_bytes=%d output_bytes=%d output=%06d.sst bottommost=%t entries=%d duration=%s",
+		level, len(inputs), inputBytes, result.Size, result.ID, bottommost, summary.Entries, time.Since(start))
 	return true, nil
+}
+
+// hasTablesBelow reports whether any table sits at a level deeper than level.
+func hasTablesBelow(tables []storage.TableMeta, level int) bool {
+	for _, table := range tables {
+		if table.Level > level {
+			return true
+		}
+	}
+	return false
 }

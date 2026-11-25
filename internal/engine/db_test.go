@@ -1765,6 +1765,143 @@ func TestCompactionEvictsDeletedTablesFromCache(t *testing.T) {
 	}
 }
 
+// Compaction policies for driving compaction by hand in tests.
+var (
+	neverCompact = compaction.CompactionPolicy{L0TargetBytes: 1 << 40, L0FileTrigger: 1 << 30, LevelMultiplier: 2}
+	compactL0    = compaction.CompactionPolicy{L0TargetBytes: 1, L0FileTrigger: 1 << 30, LevelMultiplier: 1 << 20}
+	compactL1    = compaction.CompactionPolicy{L0TargetBytes: 1, L0FileTrigger: 1 << 30, LevelMultiplier: 2}
+)
+
+func compactOnce(t *testing.T, db *DB, policy compaction.CompactionPolicy) {
+	t.Helper()
+	db.compaction = policy
+	if compacted, err := db.compactOneTriggeredLevel(); err != nil || !compacted {
+		t.Fatalf("compactOneTriggeredLevel() = %v, %v", compacted, err)
+	}
+	db.compaction = neverCompact
+}
+
+// levelEntries returns "key@seq/tombstone" for every entry stored at level.
+func levelEntries(t *testing.T, db *DB, level int) []string {
+	t.Helper()
+	db.mu.RLock()
+	tables := append([]storage.TableMeta(nil), db.manifest.Tables...)
+	db.mu.RUnlock()
+	var entries []string
+	for _, meta := range tables {
+		if meta.Level != level {
+			continue
+		}
+		data, err := os.ReadFile(filepath.Join(db.tablesDir, fmt.Sprintf("%06d.sst", meta.ID)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		decoded, err := sstable.DecodeSSTable(data)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, entry := range decoded {
+			entries = append(entries, fmt.Sprintf("%s@%d/%t", entry.Key, entry.Seq, entry.Tombstone))
+		}
+	}
+	return entries
+}
+
+func TestBottommostCompactionDropsTombstonesAndKeepsSequence(t *testing.T) {
+	directory := t.TempDir()
+	options := Options{DataDir: directory, MemTableMaxSize: 1, CompactionPolicy: neverCompact}
+	db, err := Open(options)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Every write fills the 1-byte memtable, so each becomes an L0 table.
+	if err := db.Put([]byte("k"), []byte("old")); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Delete([]byte("k")); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.WaitForFlushes(); err != nil {
+		t.Fatal(err)
+	}
+
+	// L0 -> L1 with nothing below: the tombstone and the value it hid are
+	// both dropped, leaving no output table at all.
+	compactOnce(t, db, compactL0)
+	db.mu.RLock()
+	remaining := len(db.manifest.Tables)
+	db.mu.RUnlock()
+	if remaining != 0 {
+		t.Fatalf("tables after bottommost compaction = %d, want 0", remaining)
+	}
+	if files, _ := filepath.Glob(filepath.Join(directory, "tables", "*.sst")); len(files) != 0 {
+		t.Fatalf("SSTable files left: %v", files)
+	}
+	if _, ok := get(t, db, []byte("k")); ok {
+		t.Fatal("deleted key is visible after its tombstone was dropped")
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// The dropped tombstone carried the highest sequence (2). The manifest
+	// keeps it, so sequences are never reused after a restart.
+	db, err = Open(options)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if db.lastSequence != 2 {
+		t.Fatalf("restored sequence = %d, want 2", db.lastSequence)
+	}
+	if _, ok := get(t, db, []byte("k")); ok {
+		t.Fatal("deleted key is visible after reopen")
+	}
+}
+
+func TestTombstoneKeptWhileOlderVersionsLiveBelow(t *testing.T) {
+	db, err := Open(Options{DataDir: t.TempDir(), MemTableMaxSize: 1, CompactionPolicy: neverCompact})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if err := db.Put([]byte("k"), []byte("old")); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.WaitForFlushes(); err != nil {
+		t.Fatal(err)
+	}
+	compactOnce(t, db, compactL0) // k=old moves to L1
+	compactOnce(t, db, compactL1) // and on to L2
+
+	if err := db.Delete([]byte("k")); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.WaitForFlushes(); err != nil {
+		t.Fatal(err)
+	}
+	// L0 -> L1 is not bottommost (k=old lives in L2), so the tombstone stays.
+	compactOnce(t, db, compactL0)
+	if got := fmt.Sprint(levelEntries(t, db, 1)); got != "[k@2/true]" {
+		t.Fatalf("L1 entries = %s, want the tombstone kept", got)
+	}
+	if got := fmt.Sprint(levelEntries(t, db, 2)); got != "[k@1/false]" {
+		t.Fatalf("L2 entries = %s, want the old value", got)
+	}
+	if _, ok := get(t, db, []byte("k")); ok {
+		t.Fatal("tombstone did not hide the older value below it")
+	}
+
+	// L1 -> L2 is bottommost: tombstone and old value are both dropped.
+	compactOnce(t, db, compactL1)
+	if got := len(levelEntries(t, db, 1)) + len(levelEntries(t, db, 2)); got != 0 {
+		t.Fatalf("%d entries left after bottommost compaction, want 0", got)
+	}
+	if _, ok := get(t, db, []byte("k")); ok {
+		t.Fatal("deleted key reappeared")
+	}
+}
+
 func TestOpenRestoresSequenceFromManifest(t *testing.T) {
 	directory := t.TempDir()
 	db, err := Open(testOptions(directory))

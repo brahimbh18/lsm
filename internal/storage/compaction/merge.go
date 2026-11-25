@@ -56,10 +56,12 @@ func SelectCompaction(level int, source, next []SSTableMeta) (selected, overlapp
 
 // Merge streams the union of sorted inputs into w in key order. When several
 // inputs hold the same key, only the entry with the highest sequence is
-// written; tombstones are kept, because dropping them is only safe at the
-// bottommost level. Memory use is one block per input plus the writer's
-// block, independent of how large the inputs are.
-func Merge(w *sstable.Writer, inputs ...*sstable.Iterator) error {
+// written. If that entry is a tombstone it is written too, unless
+// dropTombstones is set: that is only safe when the output goes to the
+// bottommost level, where no older version of the key can exist below it.
+// Memory use is one block per input plus the writer's block, independent of
+// how large the inputs are.
+func Merge(w *sstable.Writer, dropTombstones bool, inputs ...*sstable.Iterator) error {
 	queue := make(mergeQueue, 0, len(inputs))
 	for _, input := range inputs {
 		if input.Next() {
@@ -74,8 +76,10 @@ func Merge(w *sstable.Writer, inputs ...*sstable.Iterator) error {
 		// The queue orders by key, then by descending sequence, so the head
 		// is the newest version of the smallest key.
 		newest := heap.Pop(&queue).(*sstable.Iterator)
-		if err := w.Add(newest.Entry()); err != nil {
-			return err
+		if !newest.Entry().Tombstone || !dropTombstones {
+			if err := w.Add(newest.Entry()); err != nil {
+				return err
+			}
 		}
 		// Pop older versions of the same key before advancing anything: an
 		// iterator's entry is only valid until its next call to Next.
@@ -135,7 +139,7 @@ func CompactSSTables(tables ...*sstable.SSTable) (*sstable.SSTable, error) {
 	var buffer bytes.Buffer
 	buffer.Grow(size)
 	writer := sstable.NewWriter(&buffer)
-	if err := Merge(writer, inputs...); err != nil {
+	if err := Merge(writer, false, inputs...); err != nil {
 		return nil, err
 	}
 	if _, err := writer.Finish(); err != nil {

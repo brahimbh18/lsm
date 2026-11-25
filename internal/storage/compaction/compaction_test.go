@@ -221,3 +221,51 @@ func TestMergeReportsCorruptInput(t *testing.T) {
 		t.Fatalf("CompactSSTables() error = %v, want %v", err, sstable.ErrChecksumMismatch)
 	}
 }
+
+func TestMergeDropsTombstonesOnlyWhenAsked(t *testing.T) {
+	older := buildTestTable(t, []memtable.Entry{
+		{Key: []byte("deleted"), Value: []byte("old"), Seq: 1},
+		{Key: []byte("kept"), Value: []byte("value"), Seq: 2},
+	})
+	newer := buildTestTable(t, []memtable.Entry{
+		{Key: []byte("deleted"), Seq: 3, Tombstone: true},
+		{Key: []byte("only-tombstone"), Seq: 4, Tombstone: true},
+	})
+	merge := func(drop bool) []memtable.Entry {
+		var iterators []*sstable.Iterator
+		for _, table := range []*sstable.SSTable{older, newer} {
+			reader, err := sstable.NewReader(bytes.NewReader(table.Data), int64(len(table.Data)))
+			if err != nil {
+				t.Fatal(err)
+			}
+			iterators = append(iterators, reader.Iter())
+		}
+		var buffer bytes.Buffer
+		writer := sstable.NewWriter(&buffer)
+		if err := Merge(writer, drop, iterators...); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := writer.Finish(); err != nil {
+			t.Fatal(err)
+		}
+		entries, err := sstable.DecodeSSTable(buffer.Bytes())
+		if err != nil {
+			t.Fatal(err)
+		}
+		return entries
+	}
+	describe := func(entries []memtable.Entry) string {
+		var parts []string
+		for _, entry := range entries {
+			parts = append(parts, fmt.Sprintf("%s@%d/%t", entry.Key, entry.Seq, entry.Tombstone))
+		}
+		return fmt.Sprint(parts)
+	}
+	if got, want := describe(merge(false)), "[deleted@3/true kept@2/false only-tombstone@4/true]"; got != want {
+		t.Fatalf("keep tombstones: %s, want %s", got, want)
+	}
+	// Dropping removes each tombstone and, with it, the older version it hid.
+	if got, want := describe(merge(true)), "[kept@2/false]"; got != want {
+		t.Fatalf("drop tombstones: %s, want %s", got, want)
+	}
+}
