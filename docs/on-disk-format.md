@@ -411,8 +411,6 @@ Only after step 4 may the engine delete WALs or compaction inputs.
 - **No WAL magic number or version**: only SSTables are self-identifying.
 - **No Bloom filter**, so every table whose key range covers the key is
   searched.
-- **The index is re-read on every lookup**: no table cache keeps open files
-  and parsed indexes in memory between `Get` calls.
 - **Recovery reads every table in full** to find the highest sequence number;
   storing it in the footer or the manifest would make `Open` read only
   metadata.

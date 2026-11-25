@@ -192,6 +192,7 @@ func (db *DB) compactOneTriggeredLevel() (bool, error) {
 	}
 	db.waitForTableRefs(inputIDsList)
 	for _, input := range inputs {
+		db.tables.evict(input.ID)
 		if err := tableStore.Delete(input.ID); err != nil {
 			return false, err
 		}

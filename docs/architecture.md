@@ -42,7 +42,7 @@ When the active memtable reaches its configured byte count after a group, the le
 
 ## Read flow
 
-`DB.Get` briefly takes `db.mu` to capture the active memtable, frozen memtable pointers, and manifest table metadata as one snapshot. It pins each table ID in that snapshot and releases the lock. It then searches layers from newest to oldest and stops at the first layer that holds the key: the active memtable, frozen memtables (newest first), L0 tables (highest ID first, since only flushes create L0 tables and they allocate IDs in flush order), then L1, L2, and so on. A tombstone found first returns not-found. For each SSTable whose manifest key range covers the key, it opens the file through `Storage.OpenTable`, which reads the footer and index, and reads at most one block. It releases table pins when finished.
+`DB.Get` briefly takes `db.mu` to capture the active memtable, frozen memtable pointers, and manifest table metadata as one snapshot. It pins each table ID in that snapshot and releases the lock. It then searches layers from newest to oldest and stops at the first layer that holds the key: the active memtable, frozen memtables (newest first), L0 tables (highest ID first, since only flushes create L0 tables and they allocate IDs in flush order), then L1, L2, and so on. A tombstone found first returns not-found. For each SSTable whose manifest key range covers the key, it acquires the table from the table cache (`table_cache.go`) and reads at most one block. The cache keeps up to `Options.TableCacheSize` tables (default 256) open with their parsed index, evicting the least recently used; a miss opens the file through `Storage.OpenTable`, which reads and verifies the footer and index. Cached tables are reference counted, so a table evicted or deleted while a `Get` is using it is closed only after that `Get` releases it. Compaction evicts each input from the cache before deleting its file, and `Close` closes all cached tables. It releases table pins when finished.
 
 Stopping early is correct because layer order matches sequence order: flushes and compactions move data only from newer layers to older ones, and L1+ tables within a level do not overlap. Recovery preserves this by replaying only WAL records whose sequence is above the highest sequence in the manifest's SSTables (see Startup and recovery).
 
@@ -88,7 +88,7 @@ Correctness constraints to preserve when changing these paths:
 
 ## Known limitations and open questions
 
-- **Confirmed:** point lookups read one block per candidate table but re-read the index on each `Get` (no table cache), and no Bloom filter is used.
+- **Confirmed:** point lookups read one block per candidate table through the table cache; no Bloom filter is used, so a table whose key range covers a missing key is still searched.
 - **Confirmed:** startup replays eligible WALs into a single active memtable without enforcing its configured threshold.
 - **Assumption:** durability of creates, renames, and their ordering relies on `fsync` of the containing directory, as on Linux ext4/xfs. Platforms where directory fsync is a no-op are not covered.
 - **Confirmed:** the RESP server does not track connection goroutines or wait for them when `Serve` returns. The command's listener shutdown therefore does not itself guarantee in-flight requests are drained before deferred DB close.

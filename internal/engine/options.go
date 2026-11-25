@@ -63,4 +63,7 @@ type Options struct {
 	DebugLogger      DebugLogger
 	DebugLevel       int
 	CompactionPolicy compaction.CompactionPolicy
+	// TableCacheSize is how many SSTables Get keeps open with their parsed
+	// index (default DefaultTableCacheSize).
+	TableCacheSize int
 }

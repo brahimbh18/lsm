@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -24,6 +25,9 @@ func Open(options Options) (*DB, error) {
 	tablesDir := filepath.Join(options.DataDir, "tables")
 	if options.MemTableMaxSize <= 0 {
 		options.MemTableMaxSize = DefaultMemTableMaxSize
+	}
+	if options.TableCacheSize <= 0 {
+		options.TableCacheSize = DefaultTableCacheSize
 	}
 	if options.SyncPolicy < SyncPolicyAlways || options.SyncPolicy > SyncPolicyNever {
 		return nil, fmt.Errorf("unknown WAL sync policy %d", options.SyncPolicy)
@@ -85,6 +89,13 @@ func Open(options Options) (*DB, error) {
 		return nil, err
 	}
 	db.flushStorage = tableStore
+	db.tables = newTableCache(options.TableCacheSize, func(id uint64) (*storage.Table, error) {
+		store, ok := db.flushStorage.(compactableStorage)
+		if !ok {
+			return nil, errors.New("table storage does not support reads")
+		}
+		return store.OpenTable(id)
+	})
 	manifestExists, err := storage.ManifestExists(tablesDir)
 	if err != nil {
 		return nil, err

@@ -86,6 +86,7 @@ type DB struct {
 	flushCond        *sync.Cond
 	nextMemtableID   uint64
 	manifest         storage.Manifest
+	tables           *tableCache
 	tableRefs        map[uint64]int
 	tableRefsCond    *sync.Cond
 	tablesDir        string
@@ -146,6 +147,7 @@ func (db *DB) Close() error {
 	db.flushWorker.Wait()
 	close(db.compactionQueue)
 	db.compactionWorker.Wait()
+	db.tables.close()
 	syncErr := db.walSyncer.Close()
 	db.mu.Lock()
 	flushErr := db.flushErr

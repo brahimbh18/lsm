@@ -44,8 +44,7 @@ func (db *DB) Get(key []byte) (value []byte, found bool, err error) {
 			return visibleValue(entry)
 		}
 	}
-	tableStore, ok := db.flushStorage.(compactableStorage)
-	if !ok {
+	if _, ok := db.flushStorage.(compactableStorage); !ok {
 		return nil, false, nil
 	}
 	sortNewestFirst(tables)
@@ -53,13 +52,13 @@ func (db *DB) Get(key []byte) (value []byte, found bool, err error) {
 		if len(meta.Smallest) > 0 && (bytes.Compare(key, meta.Smallest) < 0 || bytes.Compare(key, meta.Largest) > 0) {
 			continue
 		}
-		table, err := tableStore.OpenTable(meta.ID)
+		table, err := db.tables.acquire(meta.ID)
 		if err != nil {
 			db.log(1, "[GET] OPEN table=%06d error=%v", meta.ID, err)
 			return nil, false, fmt.Errorf("open SSTable %06d: %w", meta.ID, err)
 		}
-		entry, ok, err := table.Get(key)
-		_ = table.Close()
+		entry, ok, err := table.table.Get(key)
+		db.tables.release(table)
 		if err != nil {
 			db.log(1, "[GET] READ table=%06d error=%v", meta.ID, err)
 			return nil, false, fmt.Errorf("read SSTable %06d: %w", meta.ID, err)

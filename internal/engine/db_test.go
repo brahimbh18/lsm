@@ -1705,3 +1705,46 @@ func TestFailedGroupFailsEveryWriteInIt(t *testing.T) {
 		}
 	}
 }
+
+func TestCompactionEvictsDeletedTablesFromCache(t *testing.T) {
+	db, err := Open(Options{
+		DataDir:          t.TempDir(),
+		MemTableMaxSize:  10,
+		CompactionPolicy: compaction.CompactionPolicy{L0TargetBytes: 1 << 62, L0FileTrigger: 1 << 30, LevelMultiplier: 10},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	for _, key := range []string{"a", "b", "c"} {
+		if err := db.Put([]byte(key), []byte("value-"+key+"!!")); err != nil {
+			t.Fatal(err)
+		}
+		if err := db.WaitForFlushes(); err != nil {
+			t.Fatal(err)
+		}
+		// Each value fills the 10-byte memtable, so each key gets its own table.
+		get(t, db, []byte(key)) // caches the table holding key
+	}
+	db.mu.RLock()
+	inputs := append([]storage.TableMeta(nil), db.manifest.Tables...)
+	db.mu.RUnlock()
+
+	db.compaction = compaction.CompactionPolicy{L0TargetBytes: 1 << 62, L0FileTrigger: 3, LevelMultiplier: 10}
+	if compacted, err := db.compactOneTriggeredLevel(); err != nil || !compacted {
+		t.Fatalf("compactOneTriggeredLevel() = %v, %v", compacted, err)
+	}
+	db.tables.mu.Lock()
+	for _, input := range inputs {
+		if _, cached := db.tables.tables[input.ID]; cached {
+			db.tables.mu.Unlock()
+			t.Fatalf("deleted input table %06d is still cached", input.ID)
+		}
+	}
+	db.tables.mu.Unlock()
+	for _, key := range []string{"a", "b", "c"} {
+		if value, ok := get(t, db, []byte(key)); !ok || string(value) != "value-"+key+"!!" {
+			t.Fatalf("Get(%s) after compaction = %q, %v", key, value, ok)
+		}
+	}
+}
