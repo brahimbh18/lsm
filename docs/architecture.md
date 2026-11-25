@@ -17,6 +17,8 @@ This document records behavior found in the implementation. Paths are relative t
 
 ## Data structures and formats
 
+Byte-level diagrams and annotated hex dumps of the WAL, SSTable, and MANIFEST formats are in [on-disk-format.md](on-disk-format.md).
+
 `memtable.Entry` carries byte-slice key/value, `Seq uint64`, and `Tombstone bool`. A `MemTable` keeps entries sorted by key and replaces the existing entry for that key. `DB.lastSequence` assigns increasing sequence numbers during writes and is restored from SSTables and replayed WALs.
 
 WAL records have a 16-byte big-endian header: key length (uint32), value length (uint32), and sequence (uint64), followed by key, value, and a 4-byte CRC-32. The high key-length bit marks a tombstone; tombstones have zero value length. WAL replay truncates an incomplete trailing record, rejects a complete record with a bad checksum, and rejects tombstones with a value. See `wal.encode`, `WAL.AppendEntry`, and `WAL.Replay`.
