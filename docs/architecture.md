@@ -23,7 +23,7 @@ Byte-level diagrams and annotated hex dumps of the WAL, SSTable, and MANIFEST fo
 
 WAL records have a 16-byte big-endian header: key length (uint32), value length (uint32), and sequence (uint64), followed by key, value, and a 4-byte CRC-32. The high key-length bit marks a tombstone; tombstones have zero value length. WAL replay truncates an incomplete trailing record, rejects a complete record with a bad checksum, and rejects tombstones with a value. See `wal.encode`, `WAL.AppendEntry`, and `WAL.Replay`.
 
-SSTable records use the same 16-byte header and tombstone flag, followed by key and value; they have no per-record CRC in the current encoding. Records are grouped into blocks up to `sstable.MaxBlockSize` (4 KiB, except a single oversized record), followed by 16-byte index entries containing block offset and size, then a 16-byte footer containing index offset and size. `DecodeSSTable` validates boundaries and decodes every record. `DB.Get` does not use the index to seek to a key.
+SSTable records use the same 16-byte header and tombstone flag, followed by key and value. Records are grouped into blocks up to `sstable.MaxBlockSize` (4 KiB, except a single oversized record); each block is followed by a CRC-32C. The index holds one entry per block (offset, size, first key). A 32-byte footer stores the index offset, size, and CRC-32C, the format version, and the magic number `LSMTABLE`. `sstable.NewReader` verifies the footer and index; `Reader.Get` binary-searches first keys and reads and verifies one block. `DecodeSSTable` verifies and decodes every block.
 
 The `tables/MANIFEST` file is JSON containing a `Tables` list and `min_live_wal_id`. Each `TableMeta` stores ID, level, size, smallest key, and largest key. The WAL boundary is the smallest ID that recovery must replay; lower IDs have been installed in SSTables. `WriteManifest` writes `MANIFEST.tmp`, syncs that file, closes it, and renames it to `MANIFEST`, then syncs `tables/` (`fsutil.SyncDir`). That one directory sync makes both the rename and every SSTable created earlier in `tables/` durable, so a successful `WriteManifest` is the commit point after which WALs and compaction inputs may be deleted. SSTable file names are six-digit numeric IDs with `.sst`; WAL names are `wal-` plus a six-digit ID and `.log`. These ID namespaces are independent.
 
@@ -35,7 +35,7 @@ When the active memtable reaches its configured byte count, the writer creates a
 
 ## Read flow
 
-`DB.Get` briefly takes `db.mu` to capture the active memtable, frozen memtable pointers, and manifest table metadata as one snapshot. It pins each table ID in that snapshot, releases the lock, then scans all captured layers and selects the matching entry with the greatest sequence. A newest tombstone returns not-found. It releases table pins when finished. SSTable reads still decode every record in a candidate table.
+`DB.Get` briefly takes `db.mu` to capture the active memtable, frozen memtable pointers, and manifest table metadata as one snapshot. It pins each table ID in that snapshot, releases the lock, then scans all captured layers and selects the matching entry with the greatest sequence. A newest tombstone returns not-found. It releases table pins when finished. For each SSTable whose manifest key range covers the key, it opens the file through `Storage.OpenTable`, which reads the footer and index, and reads at most one block.
 
 **Current limitation:** SSTable read or decode errors are logged and skipped by `DB.Get`, which can report not-found or an older value instead of a storage error. The public `Get` signature cannot return an error.
 
@@ -79,7 +79,7 @@ Correctness constraints to preserve when changing these paths:
 
 ## Known limitations and open questions
 
-- **Confirmed:** SSTable reads load and decode full files; no Bloom filter or key-directed block lookup is used.
+- **Confirmed:** point lookups read one block per candidate table but re-read the index on each `Get` (no table cache), and no Bloom filter is used.
 - **Confirmed:** `DB.Get` cannot distinguish missing keys from storage read/decode errors because errors are logged and skipped.
 - **Confirmed:** startup replays eligible WALs into a single active memtable without enforcing its configured threshold.
 - **Assumption:** durability of creates, renames, and their ordering relies on `fsync` of the containing directory, as on Linux ext4/xfs. Platforms where directory fsync is a no-op are not covered.
@@ -88,5 +88,5 @@ Correctness constraints to preserve when changing these paths:
 - **Not implemented:** replication, consensus, multi-process coordination, snapshots, and distributed durability.
 - **Unverified:** complete crash consistency for each partial SSTable write, manifest update, rename, and deletion point. Tests currently cover orderly close/reopen and selected flush failures, not systematic power-loss fault injection.
 - **Unverified:** race freedom under all supported operation interleavings. Existing concurrency tests cover selected put/get/freeze and put/delete workloads; they do not cover close/rotation deadlock or run every test under the race detector.
-- **Confirmed:** recovery fails if a manifest-referenced SSTable is missing or undecodable, and deletes unreferenced SSTables and WALs below the boundary. SSTables carry no checksum, so silent corruption inside a decodable table is not detected.
+- **Confirmed:** recovery fails if a manifest-referenced SSTable is missing or undecodable, and deletes unreferenced SSTables and WALs below the boundary. Recovery decodes every manifest table in full, so a block whose CRC does not match fails `Open`.
 - **Open design question:** what public read behavior should expose storage corruption, given `Get` currently returns only `(value, found)`.

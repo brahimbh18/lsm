@@ -50,7 +50,7 @@ func (s *Storage) WriteWithInfo(table *sstable.SSTable) (WriteResult, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	path := filepath.Join(s.directory, fmt.Sprintf("%06d.sst", s.nextID))
+	path := s.tablePath(s.nextID)
 	file, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0644)
 	if err != nil {
 		return WriteResult{}, err
@@ -87,16 +87,51 @@ func (s *Storage) WriteWithInfo(table *sstable.SSTable) (WriteResult, error) {
 	}, nil
 }
 
+// Read loads a whole SSTable into memory, for compaction and recovery.
 func (s *Storage) Read(id uint64) (*sstable.SSTable, error) {
-	data, err := os.ReadFile(filepath.Join(s.directory, fmt.Sprintf("%06d.sst", id)))
+	data, err := os.ReadFile(s.tablePath(id))
 	if err != nil {
 		return nil, err
 	}
 	return &sstable.SSTable{Data: data}, nil
 }
 
+// Table is an open SSTable file for point lookups. Only its footer and index
+// are in memory; Get reads one block from the file. Close releases the file.
+type Table struct {
+	*sstable.Reader
+	file *os.File
+}
+
+func (t *Table) Close() error {
+	return t.file.Close()
+}
+
+// OpenTable opens an SSTable and verifies its footer and index.
+func (s *Storage) OpenTable(id uint64) (*Table, error) {
+	file, err := os.Open(s.tablePath(id))
+	if err != nil {
+		return nil, err
+	}
+	info, err := file.Stat()
+	if err != nil {
+		_ = file.Close()
+		return nil, err
+	}
+	reader, err := sstable.NewReader(file, info.Size())
+	if err != nil {
+		_ = file.Close()
+		return nil, err
+	}
+	return &Table{Reader: reader, file: file}, nil
+}
+
 func (s *Storage) Delete(id uint64) error {
-	return os.Remove(filepath.Join(s.directory, fmt.Sprintf("%06d.sst", id)))
+	return os.Remove(s.tablePath(id))
+}
+
+func (s *Storage) tablePath(id uint64) string {
+	return filepath.Join(s.directory, fmt.Sprintf("%06d.sst", id))
 }
 
 func nextTableID(directory string) (uint64, error) {

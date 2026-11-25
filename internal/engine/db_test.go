@@ -668,6 +668,7 @@ func TestCompactionDoesNotBlockSnapshotReadsOrDeletePinnedInputs(t *testing.T) {
 type compactionReadGate struct {
 	inner             compactableStorage
 	readCalls         int32
+	openCalls         int32
 	compactionStarted chan struct{}
 	releaseCompaction chan struct{}
 	readerStarted     chan struct{}
@@ -679,16 +680,22 @@ func (g *compactionReadGate) WriteWithInfo(table *sstable.SSTable) (storage.Writ
 	return g.inner.WriteWithInfo(table)
 }
 
+// Read is used by compaction; the first call pauses until released.
 func (g *compactionReadGate) Read(id uint64) (*sstable.SSTable, error) {
-	switch atomic.AddInt32(&g.readCalls, 1) {
-	case 1:
+	if atomic.AddInt32(&g.readCalls, 1) == 1 {
 		close(g.compactionStarted)
 		<-g.releaseCompaction
-	case 2:
+	}
+	return g.inner.Read(id)
+}
+
+// OpenTable is used by Get; the first call pauses until released.
+func (g *compactionReadGate) OpenTable(id uint64) (*storage.Table, error) {
+	if atomic.AddInt32(&g.openCalls, 1) == 1 {
 		close(g.readerStarted)
 		<-g.releaseReader
 	}
-	return g.inner.Read(id)
+	return g.inner.OpenTable(id)
 }
 
 func (g *compactionReadGate) Delete(id uint64) error {
@@ -1355,5 +1362,46 @@ func TestCompactionKeepsOutputWhenManifestInstallFails(t *testing.T) {
 	defer db.Close()
 	if value, ok := db.Get([]byte("key")); !ok || string(value) != "value" {
 		t.Fatalf("Get(key) = %q, %v", value, ok)
+	}
+}
+
+func TestOpenFailsWhenManifestTableBlockIsCorrupt(t *testing.T) {
+	directory := t.TempDir()
+	db, err := Open(testOptions(directory))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for index := 0; index < 5; index++ {
+		if err := db.Put([]byte(fmt.Sprintf("key-%d", index)), []byte("value")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := db.WaitForFlushes(); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	manifest, err := storage.ReadManifest(filepath.Join(directory, "tables"))
+	if err != nil || len(manifest.Tables) == 0 {
+		t.Fatalf("manifest = %+v, error = %v", manifest, err)
+	}
+
+	// Flip one byte inside the first block's value; footer and index stay valid.
+	path := filepath.Join(directory, "tables", fmt.Sprintf("%06d.sst", manifest.Tables[0].ID))
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	data[20] ^= 0xff
+	if err := os.WriteFile(path, data, 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	if db, err := Open(testOptions(directory)); !errors.Is(err, sstable.ErrChecksumMismatch) {
+		if db != nil {
+			_ = db.Close()
+		}
+		t.Fatalf("Open() error = %v, want %v", err, sstable.ErrChecksumMismatch)
 	}
 }

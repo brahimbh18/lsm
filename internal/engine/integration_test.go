@@ -2,7 +2,6 @@ package engine
 
 import (
 	"bytes"
-	"encoding/binary"
 	"errors"
 	"fmt"
 	"os"
@@ -187,21 +186,8 @@ func verifySSTableLayout(t *testing.T, path string) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(data) < 16 {
-		t.Fatalf("SSTable %s is too small", path)
-	}
-	footerStart := len(data) - 16
-	indexOffset := binary.BigEndian.Uint64(data[footerStart : footerStart+8])
-	indexSize := binary.BigEndian.Uint64(data[footerStart+8:])
-	if indexOffset > uint64(footerStart) || indexSize != uint64(footerStart)-indexOffset || indexSize%16 != 0 {
-		t.Fatalf("invalid SSTable footer in %s", path)
-	}
-	for offset := indexOffset; offset < indexOffset+indexSize; offset += 16 {
-		blockOffset := binary.BigEndian.Uint64(data[offset : offset+8])
-		blockSize := binary.BigEndian.Uint64(data[offset+8 : offset+16])
-		if blockSize == 0 || blockOffset+blockSize > indexOffset {
-			t.Fatalf("invalid block index entry in %s", path)
-		}
+	if _, err := sstable.DecodeSSTable(data); err != nil {
+		t.Fatalf("invalid SSTable %s: %v", path, err)
 	}
 }
 

@@ -3,6 +3,7 @@ package sstable
 import (
 	"bytes"
 	"encoding/binary"
+	"hash/crc32"
 	"testing"
 
 	"lsm/internal/memtable"
@@ -76,18 +77,16 @@ func TestBuilderSplitsBlocks(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Build() error = %v", err)
 	}
-	footerStart := len(built.Data) - 16
-	indexOffset := binary.BigEndian.Uint64(built.Data[footerStart : footerStart+8])
-	indexSize := binary.BigEndian.Uint64(built.Data[footerStart+8:])
-	if indexSize/16 != uint64(len(entries)) {
-		t.Fatalf("block count = %d, want %d", indexSize/16, len(entries))
+	reader := mustReader(t, built.Data)
+	if len(reader.index) != len(entries) {
+		t.Fatalf("block count = %d, want %d", len(reader.index), len(entries))
 	}
-
 	for entryIndex, entry := range entries {
-		indexEntryOffset := int(indexOffset) + entryIndex*16
-		blockOffset := binary.BigEndian.Uint64(built.Data[indexEntryOffset : indexEntryOffset+8])
-		blockSize := binary.BigEndian.Uint64(built.Data[indexEntryOffset+8 : indexEntryOffset+16])
-		if !bytes.Equal(built.Data[blockOffset:blockOffset+blockSize], EncodeRecord(entry)) {
+		block := reader.index[entryIndex]
+		if !bytes.Equal(block.FirstKey, entry.Key) {
+			t.Fatalf("block %d first key = %q, want %q", entryIndex, block.FirstKey, entry.Key)
+		}
+		if !bytes.Equal(built.Data[block.Offset:block.Offset+block.Size], EncodeRecord(entry)) {
 			t.Fatalf("entry %d was not kept as one block", entryIndex)
 		}
 	}
@@ -104,10 +103,8 @@ func TestBuilderSplitsBlocks(t *testing.T) {
 	if err != nil {
 		t.Fatalf("large Build() error = %v", err)
 	}
-	largeFooterStart := len(largeBuilt.Data) - 16
-	largeIndexSize := binary.BigEndian.Uint64(largeBuilt.Data[largeFooterStart+8:])
-	if largeIndexSize != 16 {
-		t.Fatalf("oversized entry block count = %d, want 1", largeIndexSize/16)
+	if count := len(mustReader(t, largeBuilt.Data).index); count != 1 {
+		t.Fatalf("oversized entry block count = %d, want 1", count)
 	}
 }
 
@@ -141,38 +138,59 @@ func TestBuilderSSTableLayout(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Build() error = %v", err)
 	}
-	tableData := built.Data
+	data := built.Data
 
-	dataEnd := 0
-	for _, block := range blocks {
-		dataEnd += len(EncodeBlock(block))
-	}
-	indexSize := len(blocks) * 16
-	footerStart := len(tableData) - 16
-	if footerStart != dataEnd+indexSize {
-		t.Fatalf("footer starts at %d, want %d", footerStart, dataEnd+indexSize)
-	}
-
-	footer := Footer{
-		IndexOffset: binary.BigEndian.Uint64(tableData[footerStart : footerStart+8]),
-		IndexSize:   binary.BigEndian.Uint64(tableData[footerStart+8:]),
-	}
-	if footer.IndexOffset != uint64(dataEnd) || footer.IndexSize != uint64(indexSize) {
-		t.Fatalf("footer = %+v, want offset %d size %d", footer, dataEnd, indexSize)
-	}
-
+	// Blocks, each followed by its CRC-32C.
+	offset := 0
+	wantIndex := Index{}
 	for blockIndex, block := range blocks {
-		entryOffset := int(footer.IndexOffset) + blockIndex*16
-		entry := IndexEntry{
-			Offset: binary.BigEndian.Uint64(tableData[entryOffset : entryOffset+8]),
-			Size:   binary.BigEndian.Uint64(tableData[entryOffset+8 : entryOffset+16]),
+		encoded := EncodeBlock(block)
+		if !bytes.Equal(data[offset:offset+len(encoded)], encoded) {
+			t.Fatalf("block %d bytes do not match", blockIndex)
 		}
-		encodedBlock := EncodeBlock(block)
-		if entry.Offset+entry.Size > uint64(len(tableData)) {
-			t.Fatalf("index entry %d points outside table: %+v", blockIndex, entry)
+		trailer := binary.BigEndian.Uint32(data[offset+len(encoded):])
+		if trailer != crc32.Checksum(encoded, crc32.MakeTable(crc32.Castagnoli)) {
+			t.Fatalf("block %d CRC = %08x", blockIndex, trailer)
 		}
-		if !bytes.Equal(tableData[entry.Offset:entry.Offset+entry.Size], encodedBlock) {
-			t.Fatalf("block %d does not match its index entry", blockIndex)
-		}
+		wantIndex.Entries = append(wantIndex.Entries, IndexEntry{
+			Offset: uint64(offset), Size: uint64(len(encoded)), FirstKey: block.Records[0].Key,
+		})
+		offset += len(encoded) + BlockTrailerSize
 	}
+
+	// Index directly after the last block.
+	encodedIndex := EncodeIndex(wantIndex)
+	if !bytes.Equal(data[offset:offset+len(encodedIndex)], encodedIndex) {
+		t.Fatal("index bytes do not match")
+	}
+
+	// Footer: index offset, index size, index CRC, version, magic.
+	footer := data[len(data)-FooterSize:]
+	if len(data) != offset+len(encodedIndex)+FooterSize {
+		t.Fatalf("table size = %d, want %d", len(data), offset+len(encodedIndex)+FooterSize)
+	}
+	if got := binary.BigEndian.Uint64(footer[0:8]); got != uint64(offset) {
+		t.Fatalf("footer index offset = %d, want %d", got, offset)
+	}
+	if got := binary.BigEndian.Uint64(footer[8:16]); got != uint64(len(encodedIndex)) {
+		t.Fatalf("footer index size = %d, want %d", got, len(encodedIndex))
+	}
+	if got := binary.BigEndian.Uint32(footer[16:20]); got != crc32.Checksum(encodedIndex, crc32.MakeTable(crc32.Castagnoli)) {
+		t.Fatalf("footer index CRC = %08x", got)
+	}
+	if got := binary.BigEndian.Uint32(footer[20:24]); got != FormatVersion {
+		t.Fatalf("footer version = %d, want %d", got, FormatVersion)
+	}
+	if got := string(footer[24:32]); got != "LSMTABLE" {
+		t.Fatalf("footer magic = %q, want LSMTABLE", got)
+	}
+}
+
+func mustReader(t *testing.T, data []byte) *Reader {
+	t.Helper()
+	reader, err := NewReader(bytes.NewReader(data), int64(len(data)))
+	if err != nil {
+		t.Fatalf("NewReader() error = %v", err)
+	}
+	return reader
 }

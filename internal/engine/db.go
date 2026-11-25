@@ -48,6 +48,7 @@ type sstableStorage interface {
 type compactableStorage interface {
 	sstableStorage
 	Read(uint64) (*sstable.SSTable, error)
+	OpenTable(uint64) (*storage.Table, error)
 	Delete(uint64) error
 }
 
@@ -191,7 +192,13 @@ func Open(options Options) (*DB, error) {
 			if readErr != nil {
 				return nil, readErr
 			}
-			meta, metaErr := tableMeta(id, 0, table)
+			// Verify every block: a crash can persist the footer of a
+			// partially written file while earlier pages are missing.
+			_, metaErr := sstable.DecodeSSTable(table.Data)
+			var meta storage.TableMeta
+			if metaErr == nil {
+				meta, metaErr = tableMeta(id, 0, table)
+			}
 			if metaErr != nil {
 				db.log(1, "[OPEN] SKIP undecodable unreferenced table=%06d error=%v", id, metaErr)
 				continue
@@ -610,21 +617,19 @@ func (db *DB) Get(key []byte) ([]byte, bool) {
 		if len(meta.Smallest) > 0 && (bytes.Compare(key, meta.Smallest) < 0 || bytes.Compare(key, meta.Largest) > 0) {
 			continue
 		}
-		table, err := tableStore.Read(meta.ID)
+		table, err := tableStore.OpenTable(meta.ID)
+		if err != nil {
+			db.log(1, "[GET] OPEN table=%06d error=%v", meta.ID, err)
+			continue
+		}
+		entry, ok, err := table.Get(key)
+		_ = table.Close()
 		if err != nil {
 			db.log(1, "[GET] READ table=%06d error=%v", meta.ID, err)
 			continue
 		}
-		entries, err := sstable.DecodeSSTable(table.Data)
-		if err != nil {
-			db.log(1, "[GET] DECODE table=%06d error=%v", meta.ID, err)
-			continue
-		}
-		for _, entry := range entries {
-			if bytes.Equal(entry.Key, key) && (!found || entry.Seq > newest.Seq) {
-				newest = entry
-				found = true
-			}
+		if ok && (!found || entry.Seq > newest.Seq) {
+			newest, found = entry, true
 		}
 	}
 	if found && !newest.Tombstone {
@@ -929,17 +934,21 @@ func (db *DB) removeUnlistedTables(tableStore *storage.Storage, ids map[uint64]b
 	return nil
 }
 
+// tableMeta builds manifest metadata for a table. It reads only the footer,
+// index, and last block, so it does not verify every block.
 func tableMeta(id uint64, level int, table *sstable.SSTable) (storage.TableMeta, error) {
-	entries, err := sstable.DecodeSSTable(table.Data)
+	reader, err := sstable.NewReader(bytes.NewReader(table.Data), int64(len(table.Data)))
 	if err != nil {
 		return storage.TableMeta{}, err
 	}
-	meta := storage.TableMeta{ID: id, Level: level, Size: uint64(len(table.Data))}
-	if len(entries) > 0 {
-		meta.Smallest = append([]byte(nil), entries[0].Key...)
-		meta.Largest = append([]byte(nil), entries[len(entries)-1].Key...)
+	smallest, largest, err := reader.KeyRange()
+	if err != nil {
+		return storage.TableMeta{}, err
 	}
-	return meta, nil
+	return storage.TableMeta{
+		ID: id, Level: level, Size: uint64(len(table.Data)),
+		Smallest: smallest, Largest: largest,
+	}, nil
 }
 
 func (db *DB) Close() error {

@@ -3,6 +3,7 @@ package sstable
 import (
 	"encoding/binary"
 	"errors"
+	"hash/crc32"
 
 	"lsm/internal/memtable"
 )
@@ -10,7 +11,20 @@ import (
 var ErrRecordTooLarge = errors.New("record field exceeds uint32 length")
 var ErrMalformedRecord = errors.New("malformed SSTable record")
 
-const tombstoneFlag = uint32(1 << 31)
+const (
+	tombstoneFlag    = uint32(1 << 31)
+	recordHeaderSize = 16
+	// indexEntryHeaderSize is offset (8) + size (8) + first-key length (4).
+	indexEntryHeaderSize = 20
+)
+
+// crcTable uses the Castagnoli polynomial (CRC-32C), which modern CPUs
+// compute with a dedicated instruction.
+var crcTable = crc32.MakeTable(crc32.Castagnoli)
+
+func checksum(data []byte) uint32 {
+	return crc32.Checksum(data, crcTable)
+}
 
 type Builder struct {
 }
@@ -19,6 +33,9 @@ func NewBuilder() *Builder {
 	return &Builder{}
 }
 
+// Build encodes the memtable's entries, which are sorted by key, as an
+// SSTable: data blocks each followed by a CRC, the block index, and the
+// footer.
 func (b *Builder) Build(table *memtable.MemTable) (*SSTable, error) {
 	entries := table.Entries()
 	for _, entry := range entries {
@@ -37,18 +54,22 @@ func (b *Builder) Build(table *memtable.MemTable) (*SSTable, error) {
 	for _, block := range blocks {
 		blockData := EncodeBlock(block)
 		index.Entries = append(index.Entries, IndexEntry{
-			Offset: uint64(len(data)),
-			Size:   uint64(len(blockData)),
+			Offset:   uint64(len(data)),
+			Size:     uint64(len(blockData)),
+			FirstKey: block.Records[0].Key,
 		})
 		data = append(data, blockData...)
+		data = binary.BigEndian.AppendUint32(data, checksum(blockData))
 	}
 
 	indexOffset := uint64(len(data))
 	encodedIndex := EncodeIndex(index)
 	data = append(data, encodedIndex...)
 	data = append(data, EncodeFooter(Footer{
-		IndexOffset: indexOffset,
-		IndexSize:   uint64(len(encodedIndex)),
+		IndexOffset:   indexOffset,
+		IndexSize:     uint64(len(encodedIndex)),
+		IndexChecksum: checksum(encodedIndex),
+		Version:       FormatVersion,
 	})...)
 
 	return &SSTable{Data: data}, nil
@@ -60,14 +81,14 @@ func SplitBlocks(entries []memtable.Entry) []Block {
 	currentSize := 0
 
 	for _, entry := range entries {
-		recordSize := len(EncodeRecord(entry))
-		if len(current.Records) > 0 && currentSize+recordSize > MaxBlockSize {
+		size := recordSize(entry)
+		if len(current.Records) > 0 && currentSize+size > MaxBlockSize {
 			blocks = append(blocks, current)
 			current = Block{}
 			currentSize = 0
 		}
 		current.Records = append(current.Records, entry)
-		currentSize += recordSize
+		currentSize += size
 	}
 
 	if len(current.Records) > 0 {
@@ -76,8 +97,12 @@ func SplitBlocks(entries []memtable.Entry) []Block {
 	return blocks
 }
 
+func recordSize(entry memtable.Entry) int {
+	return recordHeaderSize + len(entry.Key) + len(entry.Value)
+}
+
 func EncodeRecord(entry memtable.Entry) []byte {
-	data := make([]byte, 16+len(entry.Key)+len(entry.Value))
+	data := make([]byte, recordSize(entry))
 	keyLength := uint32(len(entry.Key))
 	if entry.Tombstone {
 		keyLength |= tombstoneFlag
@@ -91,7 +116,7 @@ func EncodeRecord(entry memtable.Entry) []byte {
 }
 
 func DecodeRecord(data []byte) (memtable.Entry, int, error) {
-	if len(data) < 16 {
+	if len(data) < recordHeaderSize {
 		return memtable.Entry{}, 0, ErrMalformedRecord
 	}
 	encodedKeyLen := binary.BigEndian.Uint32(data[0:4])
@@ -101,56 +126,25 @@ func DecodeRecord(data []byte) (memtable.Entry, int, error) {
 	if tombstone && valueLen != 0 {
 		return memtable.Entry{}, 0, ErrMalformedRecord
 	}
-	recordLen := uint64(16) + keyLen + valueLen
+	recordLen := uint64(recordHeaderSize) + keyLen + valueLen
 	if recordLen > uint64(len(data)) {
 		return memtable.Entry{}, 0, ErrMalformedRecord
 	}
-	keyEnd := 16 + int(keyLen)
+	keyEnd := recordHeaderSize + int(keyLen)
 	value := append([]byte(nil), data[keyEnd:int(recordLen)]...)
 	if tombstone {
 		value = nil
 	}
 	return memtable.Entry{
-		Key:       append([]byte(nil), data[16:keyEnd]...),
+		Key:       append([]byte(nil), data[recordHeaderSize:keyEnd]...),
 		Value:     value,
 		Seq:       binary.BigEndian.Uint64(data[8:16]),
 		Tombstone: tombstone,
 	}, int(recordLen), nil
 }
 
-func MaxSequence(data []byte) (uint64, error) {
-	if len(data) < 16 {
-		return 0, ErrMalformedRecord
-	}
-	footerStart := len(data) - 16
-	indexOffset := binary.BigEndian.Uint64(data[footerStart : footerStart+8])
-	indexSize := binary.BigEndian.Uint64(data[footerStart+8:])
-	if indexOffset > uint64(footerStart) || indexSize != uint64(footerStart)-indexOffset || indexSize%16 != 0 {
-		return 0, ErrMalformedRecord
-	}
-
-	var maximum uint64
-	for offset := indexOffset; offset < indexOffset+indexSize; offset += 16 {
-		blockOffset := binary.BigEndian.Uint64(data[offset : offset+8])
-		blockSize := binary.BigEndian.Uint64(data[offset+8 : offset+16])
-		if blockOffset > indexOffset || blockSize > indexOffset-blockOffset {
-			return 0, ErrMalformedRecord
-		}
-		blockEnd := blockOffset + blockSize
-		for recordOffset := blockOffset; recordOffset < blockEnd; {
-			entry, recordSize, err := DecodeRecord(data[recordOffset:blockEnd])
-			if err != nil || recordSize <= 0 {
-				return 0, ErrMalformedRecord
-			}
-			if entry.Seq > maximum {
-				maximum = entry.Seq
-			}
-			recordOffset += uint64(recordSize)
-		}
-	}
-	return maximum, nil
-}
-
+// EncodeBlock concatenates a block's records. The CRC trailer is appended by
+// Build, not included here.
 func EncodeBlock(block Block) []byte {
 	var data []byte
 	for _, entry := range block.Records {
@@ -159,56 +153,27 @@ func EncodeBlock(block Block) []byte {
 	return data
 }
 
+// EncodeIndex writes one entry per block: offset (uint64), size (uint64),
+// first-key length (uint32), first key.
 func EncodeIndex(index Index) []byte {
-	data := make([]byte, len(index.Entries)*16)
-	for entryIndex, entry := range index.Entries {
-		offset := entryIndex * 16
-		binary.BigEndian.PutUint64(data[offset:offset+8], entry.Offset)
-		binary.BigEndian.PutUint64(data[offset+8:offset+16], entry.Size)
+	var data []byte
+	for _, entry := range index.Entries {
+		data = binary.BigEndian.AppendUint64(data, entry.Offset)
+		data = binary.BigEndian.AppendUint64(data, entry.Size)
+		data = binary.BigEndian.AppendUint32(data, uint32(len(entry.FirstKey)))
+		data = append(data, entry.FirstKey...)
 	}
 	return data
 }
 
+// EncodeFooter writes the fixed-size footer: index offset (uint64), index
+// size (uint64), index CRC (uint32), format version (uint32), magic (uint64).
 func EncodeFooter(footer Footer) []byte {
-	data := make([]byte, 16)
+	data := make([]byte, FooterSize)
 	binary.BigEndian.PutUint64(data[0:8], footer.IndexOffset)
 	binary.BigEndian.PutUint64(data[8:16], footer.IndexSize)
+	binary.BigEndian.PutUint32(data[16:20], footer.IndexChecksum)
+	binary.BigEndian.PutUint32(data[20:24], footer.Version)
+	binary.BigEndian.PutUint64(data[24:32], Magic)
 	return data
-}
-
-// DecodeSSTable validates and decodes every record in an SSTable. The
-// returned entries retain the table's key order.
-func DecodeSSTable(data []byte) ([]memtable.Entry, error) {
-	if len(data) < 16 {
-		return nil, ErrMalformedRecord
-	}
-	footerStart := len(data) - 16
-	indexOffset := binary.BigEndian.Uint64(data[footerStart : footerStart+8])
-	indexSize := binary.BigEndian.Uint64(data[footerStart+8:])
-	if indexOffset > uint64(footerStart) || indexSize != uint64(footerStart)-indexOffset || indexSize%16 != 0 {
-		return nil, ErrMalformedRecord
-	}
-
-	entries := make([]memtable.Entry, 0)
-	for indexPos := indexOffset; indexPos < indexOffset+indexSize; indexPos += 16 {
-		indexEnd := indexPos + 16
-		if indexEnd > uint64(footerStart) {
-			return nil, ErrMalformedRecord
-		}
-		blockOffset := binary.BigEndian.Uint64(data[indexPos : indexPos+8])
-		blockSize := binary.BigEndian.Uint64(data[indexPos+8 : indexEnd])
-		if blockOffset > indexOffset || blockSize > indexOffset-blockOffset {
-			return nil, ErrMalformedRecord
-		}
-		blockEnd := blockOffset + blockSize
-		for recordPos := blockOffset; recordPos < blockEnd; {
-			entry, recordSize, err := DecodeRecord(data[recordPos:blockEnd])
-			if err != nil || recordSize <= 0 {
-				return nil, ErrMalformedRecord
-			}
-			entries = append(entries, entry)
-			recordPos += uint64(recordSize)
-		}
-	}
-	return entries, nil
 }

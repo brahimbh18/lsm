@@ -155,31 +155,34 @@ torn tail → Truncate the file to the end of the last complete record, fsync,
 
 ---
 
-## 3. SSTable (`tables/NNNNNN.sst`)
+## 3. SSTable (`tables/NNNNNN.sst`), format version 1
 
 An SSTable is immutable once written. Records are sorted by key, with exactly
-one record per key. The file has three parts, read from the **end**:
+one record per key. The file has three parts and is read **from the end**:
 
 ```text
-offset 0                                                            end of file
-┌───────────┬───────────┬─────┬───────────┬──────────────────────┬──────────┐
-│  block 0  │  block 1  │ ... │  block N  │        index         │  footer  │
-└───────────┴───────────┴─────┴───────────┴──────────────────────┴──────────┘
-                                          ▲                      └── 16 B ──┘
-                                          │                            │
-                                          └──── footer.indexOffset ────┘
+offset 0                                                                  end of file
+┌─────────┬─────┬─────────┬─────┬─────┬─────────┬─────┬──────────────┬──────────────┐
+│ block 0 │ crc │ block 1 │ crc │ ... │ block N │ crc │    index     │ footer (32B) │
+└─────────┴─────┴─────────┴─────┴─────┴─────────┴─────┴──────────────┴──────────────┘
+                                                      ▲                     │
+                                                      └─ footer.indexOffset ┘
 ```
+
+All three CRCs in this file (one per block, plus one for the index) are
+**CRC-32C** (Castagnoli), not the IEEE CRC-32 used by the WAL.
 
 ### Blocks
 
-A block is SSTable records back to back. SSTable records have **no CRC**:
-just the 16-byte header, key and value.
+A block is SSTable records back to back, followed by a 4-byte CRC-32C of the
+block's bytes. SSTable records themselves carry no CRC; the block CRC covers
+them all at once.
 
 ```text
-block:
-┌────────────────────────┬────────────────────────┬─────┐
-│ header │ key │ value   │ header │ key │ value   │ ... │
-└────────────────────────┴────────────────────────┴─────┘
+┌────────────────────────┬────────────────────────┬─────┬──────────────┐
+│ header │ key │ value   │ header │ key │ value   │ ... │ CRC-32C (4B) │
+└────────────────────────┴────────────────────────┴─────┴──────────────┘
+└───────────── block body (covered by the CRC) ────────┘
 ```
 
 Splitting rule (`sstable.SplitBlocks`): add records to the current block; if
@@ -189,43 +192,72 @@ own.
 
 ### Index
 
-One 16-byte entry per block, in block order:
+One variable-length entry per block, in block order:
 
 ```text
-┌────────────────────────┬────────────────────────┐
-│   block offset uint64  │   block size uint64    │   ← block 0
-├────────────────────────┼────────────────────────┤
-│   block offset uint64  │   block size uint64    │   ← block 1
-├────────────────────────┼────────────────────────┤
-│          ...           │          ...           │
-└────────────────────────┴────────────────────────┘
+┌──────────────────┬──────────────────┬──────────────────┬────────────────┐
+│ block offset u64 │  block size u64  │ firstKeyLen u32  │   first key    │  ← block 0
+├──────────────────┼──────────────────┼──────────────────┼────────────────┤
+│ block offset u64 │  block size u64  │ firstKeyLen u32  │   first key    │  ← block 1
+├──────────────────┴──────────────────┴──────────────────┴────────────────┤
+│                                 ...                                      │
+└──────────────────────────────────────────────────────────────────────────┘
+ block size does not include the 4-byte CRC that follows the block
 ```
 
-The index does **not** store each block's first key, so a reader cannot use it
-to jump to the block holding a key. `DB.Get` currently decodes the whole table.
+The first keys make the index searchable. To find `key`, binary-search for the
+**last block whose first key ≤ key**. Since keys are sorted and blocks are
+contiguous, that block is the only one that can contain `key`:
+
+```text
+ index first keys:   "apple"     "grape"     "melon"     "plum"
+                        │           │           │           │
+ lookup "kiwi":         └── ≤ ──────┴── ≤ ──┐   └── > ──────┘
+                                            ▼
+                         read only block 1 (first key "grape")
+```
+
+`NewReader` rejects an index unless the blocks start at offset 0, are
+contiguous (each block, plus its CRC, ends where the next begins), end exactly
+at the index, and have strictly increasing first keys.
 
 ### Footer
 
-The last 16 bytes of the file:
+The last 32 bytes of the file, always the same size so a reader knows where
+to find it:
 
 ```text
-┌────────────────────────┬────────────────────────┐
-│  index offset uint64   │   index size uint64    │
-└────────────────────────┴────────────────────────┘
+ 0                8                16        20        24                  32
+ ┌────────────────┬────────────────┬─────────┬─────────┬───────────────────┐
+ │ indexOffset    │ indexSize      │ indexCRC│ version │ magic             │
+ │ uint64         │ uint64         │ uint32  │ uint32  │ "LSMTABLE"        │
+ └────────────────┴────────────────┴─────────┴─────────┴───────────────────┘
 ```
 
-When reading, `DecodeSSTable` checks that:
-`indexOffset + indexSize == fileSize − 16`, that `indexSize` is a multiple
-of 16, and that every block lies before the index.
+### How a lookup reads the file
+
+```text
+1. read last 32 bytes ─► magic == "LSMTABLE"?   no ─► ErrNotSSTable
+                         version == 1?          no ─► ErrUnsupportedVersion
+                         index fits before footer?  no ─► ErrMalformedRecord
+2. read the index      ─► CRC matches footer?   no ─► ErrChecksumMismatch
+3. binary-search first keys ─► pick ONE block
+4. read that block + CRC   ─► CRC matches?      no ─► ErrChecksumMismatch
+5. scan records until key == target (found) or key > target (not found)
+```
+
+On a ~16 MiB table this reads about 0.13 MiB (mostly the index) instead of the whole file, and is
+about 33× faster than decoding the entire table.
 
 ### Example
 
-`apple = "red"` (sequence 7) and `cat` deleted (sequence 9), built into one table:
+`apple = "red"` (sequence 7) and `cat` deleted (sequence 9), built into one
+table (104 bytes):
 
 ```text
 offset  bytes                                            meaning
 ──────  ───────────────────────────────────────────────  ─────────────────────────────
-                                                         ══ block 0 (0x00–0x2a) ══
+                                                         ══ block 0 body (0x00–0x2a) ══
 0x00    00 00 00 05                                      keyLen   = 5
 0x04    00 00 00 03                                      valueLen = 3
 0x08    00 00 00 00 00 00 00 07                          sequence = 7
@@ -235,26 +267,43 @@ offset  bytes                                            meaning
 0x1c    00 00 00 00                                      valueLen = 0
 0x20    00 00 00 00 00 00 00 09                          sequence = 9
 0x28    63 61 74                                         key      = "cat"
-                                                         ══ index (0x2b–0x3a) ══
-0x2b    00 00 00 00 00 00 00 00                          block 0 offset = 0
-0x33    00 00 00 00 00 00 00 2b                          block 0 size   = 43
-                                                         ══ footer (0x3b–0x4a) ══
-0x3b    00 00 00 00 00 00 00 2b                          index offset = 43
-0x43    00 00 00 00 00 00 00 10                          index size   = 16 (1 entry)
-                                                                       total: 75 bytes
+0x2b    1e ca 41 3d                                      block 0 CRC-32C of 0x00–0x2a
+                                                         ══ index (0x2f–0x47) ══
+0x2f    00 00 00 00 00 00 00 00                          block 0 offset    = 0
+0x37    00 00 00 00 00 00 00 2b                          block 0 size      = 43
+0x3f    00 00 00 05                                      first key length  = 5
+0x43    61 70 70 6c 65                                   first key         = "apple"
+                                                         ══ footer (0x48–0x67) ══
+0x48    00 00 00 00 00 00 00 2f                          index offset = 47
+0x50    00 00 00 00 00 00 00 19                          index size   = 25
+0x58    90 86 64 68                                      index CRC-32C of 0x2f–0x47
+0x5c    00 00 00 01                                      format version = 1
+0x60    4c 53 4d 54 41 42 4c 45                          magic = "LSMTABLE"
 ```
 
 ### WAL record vs SSTable record
 
-| | WAL record | SSTable record |
+| | WAL | SSTable |
 |---|---|---|
 | Header | 16 bytes | 16 bytes (identical) |
 | Tombstone | high bit of `keyLen` | high bit of `keyLen` |
-| Checksum | CRC-32 per record | none |
+| Checksum | CRC-32 (IEEE) per record | CRC-32C per block, plus one for the index |
 | Order | arrival order | sorted by key |
 | Same key twice | yes (every write is logged) | no (newest version only) |
 | File structure | records only | blocks + index + footer |
-| Magic number / version | none | none |
+| Magic number / version | none | `LSMTABLE`, version 1 |
+
+### Table metadata in two places
+
+The manifest's `smallest`/`largest` and the SSTable index store related but
+different information:
+
+| | Manifest `smallest` / `largest` | SSTable index first keys |
+|---|---|---|
+| Granularity | whole table | one entry per block |
+| Question it answers | "could this table contain the key?" | "which block in this table could?" |
+| Read from | memory (the manifest is loaded at `Open`) | the table file |
+| Used by | `Get` to skip tables; compaction to find overlaps | `Reader.Get` to read one block |
 
 ---
 
@@ -359,9 +408,11 @@ Only after step 4 may the engine delete WALs or compaction inputs.
 
 ## Known gaps in the format
 
-- **No SSTable checksums**: corruption inside a decodable SSTable is not
-  detected.
-- **No magic number or version** in any file, so a format change cannot be
-  detected or migrated automatically.
-- **No first key per block in the index**, so lookups read the whole table.
-- **No Bloom filter**, so every table whose key range covers the key is read.
+- **No WAL magic number or version**: only SSTables are self-identifying.
+- **No Bloom filter**, so every table whose key range covers the key is
+  searched.
+- **The index is re-read on every lookup**: no table cache keeps open files
+  and parsed indexes in memory between `Get` calls.
+- **Recovery reads every table in full** to find the highest sequence number;
+  storing it in the footer or the manifest would make `Open` read only
+  metadata.
