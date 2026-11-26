@@ -188,6 +188,13 @@ func Open(options Options) (*DB, error) {
 
 	// Replay WALs at or above the manifest's minimum live ID. SSTable IDs are
 	// independent and must not be used to decide whether a WAL was flushed.
+	//
+	// The recovered memtable respects the size limit: when it reaches it at
+	// the end of a WAL, it is frozen and queued for flushing once the flush
+	// worker starts, and replay continues into a new memtable. It is cut only
+	// between WALs because a flush marks whole WALs as installed (the
+	// manifest boundary), so memory stays below about the limit plus one WAL.
+	var recoveredFrozen []*flushTask
 	recoveredWALPaths := make([]string, 0, len(walIDs))
 	activeWALID := uint64(0)
 	var activeWAL *wal.WAL
@@ -240,6 +247,17 @@ func Open(options Options) (*DB, error) {
 		}
 		activeWAL, activeWALID = recovered, id
 		recoveredWALPaths = append(recoveredWALPaths, path)
+		if recoveredTable.IsFull() {
+			recoveredTable.Freeze()
+			recoveredFrozen = append(recoveredFrozen, &flushTask{state: &memTableState{
+				id: activeWALID, walThroughID: activeWALID,
+				walPaths: recoveredWALPaths, table: recoveredTable, wal: activeWAL,
+			}})
+			db.log(1, "[OPEN] FREEZE recovered memtable through wal=%s size=%d", path, recoveredTable.Size())
+			recoveredTable = memtable.New(options.MemTableMaxSize)
+			recoveredWALPaths = nil
+			activeWAL = nil // now owned by the frozen memtable; its flush closes it
+		}
 	}
 	if activeWAL != nil {
 		db.active = &memTableState{
@@ -264,6 +282,19 @@ func Open(options Options) (*DB, error) {
 	db.walSyncer = newWalSyncer(options.SyncPolicy, options.SyncInterval, db.active.wal, db.log)
 	db.startFlushWorker()
 	db.startCompactionWorker()
+	// Queue recovered frozen memtables oldest first, before any write can
+	// rotate and queue a newer one: flushing out of order could move the
+	// manifest WAL boundary past WALs that are not flushed yet.
+	if len(recoveredFrozen) > 0 {
+		db.mu.Lock()
+		db.frozenMemtables = append(db.frozenMemtables, recoveredFrozen...)
+		db.flushPending += len(recoveredFrozen)
+		db.stats.MemTablesFrozen += len(recoveredFrozen)
+		db.mu.Unlock()
+		for _, task := range recoveredFrozen {
+			db.flushQueue <- task
+		}
+	}
 	opened = true
 	return db, nil
 }

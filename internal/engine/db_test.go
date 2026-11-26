@@ -2096,3 +2096,63 @@ func TestReadersNeverSeePartOfABatch(t *testing.T) {
 	close(stop)
 	<-writerDone
 }
+
+func TestRecoveryRespectsMemtableLimit(t *testing.T) {
+	directory := t.TempDir()
+	walDir := filepath.Join(directory, "wal")
+	if err := os.MkdirAll(walDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	// Four unflushed WALs of ~1 KB each, as left by a crash.
+	sequence := uint64(0)
+	for id := uint64(1); id <= 4; id++ {
+		log, err := wal.Open(walPath(walDir, id))
+		if err != nil {
+			t.Fatal(err)
+		}
+		for index := range 10 {
+			sequence++
+			entry := memtable.Entry{Key: fmt.Appendf(nil, "wal%d-key%d", id, index), Value: bytes.Repeat([]byte{'v'}, 90), Seq: sequence}
+			if err := log.AppendEntry(entry); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := log.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	const limit = 1500 // full after every second WAL
+	db, err := Open(Options{DataDir: directory, MemTableMaxSize: limit})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if size := db.active.table.Size(); size >= limit {
+		t.Fatalf("active memtable after recovery holds %d bytes, limit %d", size, limit)
+	}
+	if err := db.WaitForFlushes(); err != nil {
+		t.Fatal(err)
+	}
+	db.mu.RLock()
+	tables, boundary := len(db.manifest.Tables), db.manifest.MinLiveWALID
+	db.mu.RUnlock()
+	if tables != 2 || boundary != 5 {
+		t.Fatalf("after recovery flushes: %d tables, WAL boundary %d; want 2 tables, boundary 5", tables, boundary)
+	}
+	for id := uint64(1); id <= 4; id++ {
+		if _, err := os.Stat(walPath(walDir, id)); !os.IsNotExist(err) {
+			t.Fatalf("flushed WAL %d still exists (stat error %v)", id, err)
+		}
+	}
+	for id := 1; id <= 4; id++ {
+		for index := range 10 {
+			if _, ok := get(t, db, fmt.Appendf(nil, "wal%d-key%d", id, index)); !ok {
+				t.Fatalf("wal%d-key%d lost during recovery", id, index)
+			}
+		}
+	}
+	if db.lastSequence != sequence {
+		t.Fatalf("sequence = %d, want %d", db.lastSequence, sequence)
+	}
+}
