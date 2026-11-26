@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"sort"
 	"sync/atomic"
 	"testing"
 
@@ -166,5 +167,29 @@ func TestReaderDetectsCorruption(t *testing.T) {
 				t.Fatalf("NewReader() error = %v, want %v", err, test.want)
 			}
 		})
+	}
+}
+
+func TestIterFromStartsAtFirstKeyAtOrAfterStart(t *testing.T) {
+	data, entries := buildTable(t, 200) // keys key-0000, key-0002, ..., key-0398
+	reader := mustReader(t, data)
+	for _, test := range []struct{ start, first string }{
+		{"", "key-0000"}, {"key-0000", "key-0000"}, {"key-0101", "key-0102"},
+		{"key-0250", "key-0250"}, {"key-0398", "key-0398"},
+	} {
+		it := reader.IterFrom([]byte(test.start))
+		if !it.Next() || string(it.Entry().Key) != test.first {
+			t.Fatalf("IterFrom(%q) first key = %q, want %q (err %v)", test.start, it.Entry().Key, test.first, it.Err())
+		}
+		count := 1
+		for it.Next() {
+			count++
+		}
+		if want := len(entries) - sort.Search(len(entries), func(i int) bool { return string(entries[i].Key) >= test.start }); count != want || it.Err() != nil {
+			t.Fatalf("IterFrom(%q) yielded %d entries, want %d (err %v)", test.start, count, want, it.Err())
+		}
+	}
+	if it := reader.IterFrom([]byte("zzz")); it.Next() {
+		t.Fatalf("IterFrom past the end yielded %q", it.Entry().Key)
 	}
 }

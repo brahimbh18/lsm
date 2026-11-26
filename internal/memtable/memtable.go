@@ -175,6 +175,27 @@ func (m *MemTable) Entries() []Entry {
 	return entries
 }
 
+// Range returns copies of the entries with start <= key < end, in key
+// order. A nil end means no upper bound.
+func (m *MemTable) Range(start, end []byte) []Entry {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+
+	var entries []Entry
+	for current := m.findGreaterOrEqual(start, nil); current != nil; current = current.next[0] {
+		if end != nil && bytes.Compare(current.entry.Key, end) >= 0 {
+			break
+		}
+		entries = append(entries, Entry{
+			Key:       bytes.Clone(current.entry.Key),
+			Value:     bytes.Clone(current.entry.Value),
+			Seq:       current.entry.Seq,
+			Tombstone: current.entry.Tombstone,
+		})
+	}
+	return entries
+}
+
 // All yields the entries in key order without copying them. The yielded
 // slices share memory with the table, so callers must not modify or retain
 // them. It is meant for frozen tables, which never change. The read lock is

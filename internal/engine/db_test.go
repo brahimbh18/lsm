@@ -4,8 +4,10 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"math/rand"
 	"os"
 	"path/filepath"
+	"sort"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -2295,6 +2297,173 @@ func TestCheckpointCopiesWhenLinkingFails(t *testing.T) {
 	defer snapshot.Close()
 	if value, ok := get(t, snapshot, []byte("k")); !ok || string(value) != "v" {
 		t.Fatalf("checkpoint Get(k) = %q, %v", value, ok)
+	}
+}
+
+func scanAll(t *testing.T, db *DB, start, end []byte) []string {
+	t.Helper()
+	it, err := db.Scan(start, end)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer it.Close()
+	var got []string
+	for it.Next() {
+		got = append(got, string(it.Key())+"="+string(it.Value()))
+	}
+	if err := it.Err(); err != nil {
+		t.Fatal(err)
+	}
+	return got
+}
+
+func TestScanMatchesReference(t *testing.T) {
+	db, err := Open(Options{DataDir: t.TempDir(), MemTableMaxSize: 512})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	random := rand.New(rand.NewSource(11))
+	reference := map[string]string{}
+	for step := range 3000 {
+		key := fmt.Sprintf("key-%04d", random.Intn(300))
+		if random.Intn(5) == 0 {
+			if err := db.Delete([]byte(key)); err != nil {
+				t.Fatal(err)
+			}
+			delete(reference, key)
+		} else {
+			value := fmt.Sprintf("v%d", step)
+			if err := db.Put([]byte(key), []byte(value)); err != nil {
+				t.Fatal(err)
+			}
+			reference[key] = value
+		}
+	}
+	// Data now spans SSTables at several levels, frozen and active memtables.
+	if err := db.WaitForFlushes(); err != nil {
+		t.Fatal(err)
+	}
+	for _, bounds := range [][2]string{
+		{"", ""}, {"key-0100", "key-0200"}, {"key-0250", ""}, {"", "key-0050"},
+		{"key-0150", "key-0150"}, {"zzz", ""}, {"key-0123x", "key-0130"},
+	} {
+		var start, end []byte
+		if bounds[0] != "" {
+			start = []byte(bounds[0])
+		}
+		if bounds[1] != "" {
+			end = []byte(bounds[1])
+		}
+		var want []string
+		for key, value := range reference {
+			if key >= bounds[0] && (bounds[1] == "" || key < bounds[1]) {
+				want = append(want, key+"="+value)
+			}
+		}
+		sort.Strings(want)
+		got := scanAll(t, db, start, end)
+		if fmt.Sprint(got) != fmt.Sprint(want) {
+			t.Fatalf("Scan(%q, %q) returned %d keys, want %d\ngot  %v\nwant %v", bounds[0], bounds[1], len(got), len(want), got, want)
+		}
+	}
+}
+
+func TestScanSeesASnapshot(t *testing.T) {
+	db, err := Open(Options{DataDir: t.TempDir(), CompactionPolicy: neverCompact})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	for _, key := range []string{"a", "b", "c"} {
+		if err := db.Put([]byte(key), []byte("old-"+key)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := db.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	it, err := db.Scan(nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Change everything after the scan started, and compact the scan's
+	// table away in the background: deletion must wait for the scan.
+	if err := db.Put([]byte("a"), []byte("new-a")); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Delete([]byte("b")); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Put([]byte("d"), []byte("new-d")); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	compacted := make(chan error, 1)
+	go func() {
+		db.compaction = compactL0
+		_, err := db.compactOneTriggeredLevel()
+		compacted <- err
+	}()
+
+	var got []string
+	for it.Next() {
+		got = append(got, string(it.Key())+"="+string(it.Value()))
+	}
+	if err := it.Err(); err != nil {
+		t.Fatal(err)
+	}
+	if fmt.Sprint(got) != "[a=old-a b=old-b c=old-c]" {
+		t.Fatalf("snapshot scan = %v", got)
+	}
+	select {
+	case <-compacted:
+		t.Fatal("compaction finished while the scan still pinned its tables")
+	case <-time.After(50 * time.Millisecond):
+	}
+	if err := it.Close(); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case err := <-compacted:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("compaction did not finish after the scan closed")
+	}
+	if got := scanAll(t, db, nil, nil); fmt.Sprint(got) != "[a=new-a c=old-c d=new-d]" {
+		t.Fatalf("scan after changes = %v", got)
+	}
+}
+
+func TestScanReportsCorruptBlock(t *testing.T) {
+	db, err := Open(Options{DataDir: t.TempDir(), CompactionPolicy: neverCompact})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if err := db.Put([]byte("key"), []byte("value-to-corrupt")); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	corruptTableHolding(t, db, "value-to-corrupt")
+	// Scan reads each table's first block to position itself, so damage
+	// there is reported by Scan; damage further in is reported by Err.
+	it, err := db.Scan(nil, nil)
+	if err == nil {
+		defer it.Close()
+		for it.Next() {
+		}
+		err = it.Err()
+	}
+	if !errors.Is(err, sstable.ErrChecksumMismatch) {
+		t.Fatalf("scan error = %v, want %v", err, sstable.ErrChecksumMismatch)
 	}
 }
 

@@ -141,3 +141,33 @@ func BenchmarkPutRandomKeys(b *testing.B) {
 		})
 	}
 }
+
+func TestRangeReturnsCopiesWithinBounds(t *testing.T) {
+	table := New(0)
+	for _, key := range []string{"a", "b", "c", "d"} {
+		if err := table.Put([]byte(key), []byte("v"+key)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	keys := func(entries []Entry) (out string) {
+		for _, entry := range entries {
+			out += string(entry.Key)
+		}
+		return out
+	}
+	for _, test := range []struct {
+		start, end []byte
+		want       string
+	}{
+		{nil, nil, "abcd"}, {[]byte("b"), []byte("d"), "bc"}, {[]byte("bb"), nil, "cd"}, {[]byte("e"), nil, ""},
+	} {
+		if got := keys(table.Range(test.start, test.end)); got != test.want {
+			t.Fatalf("Range(%q, %q) = %q, want %q", test.start, test.end, got, test.want)
+		}
+	}
+	entries := table.Range(nil, nil)
+	entries[0].Value[0] = 'X'
+	if value, _ := table.Get([]byte("a")); string(value) != "va" {
+		t.Fatal("Range returned memory shared with the table")
+	}
+}

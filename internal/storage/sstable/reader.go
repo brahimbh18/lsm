@@ -99,6 +99,7 @@ type Iterator struct {
 	entry     memtable.Entry
 	lastKey   []byte
 	started   bool
+	seek      []byte // skip entries before this key (set by IterFrom)
 	err       error
 }
 
@@ -107,9 +108,29 @@ func (r *Reader) Iter() *Iterator {
 	return &Iterator{reader: r}
 }
 
+// IterFrom returns an iterator positioned before the first entry whose key
+// is >= start. It uses the index to start at the only block that can hold
+// start, instead of reading the table from the beginning.
+func (r *Reader) IterFrom(start []byte) *Iterator {
+	block := sort.Search(len(r.index), func(i int) bool {
+		return bytes.Compare(r.index[i].FirstKey, start) > 0
+	}) - 1
+	return &Iterator{reader: r, nextBlock: max(block, 0), seek: bytes.Clone(start)}
+}
+
 // Next advances to the next entry. It returns false at the end of the table
 // or on error; check Err afterwards.
 func (it *Iterator) Next() bool {
+	for it.next() {
+		if it.seek == nil || bytes.Compare(it.entry.Key, it.seek) >= 0 {
+			it.seek = nil
+			return true
+		}
+	}
+	return false
+}
+
+func (it *Iterator) next() bool {
 	if it.err != nil {
 		return false
 	}
