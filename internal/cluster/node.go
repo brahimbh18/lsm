@@ -188,15 +188,14 @@ func Start(config Config) (n *Node, err error) {
 	return n, nil
 }
 
-// onMetaConfChange keeps the transport and the address book in line with
-// the node list (the meta group's members).
+// onMetaConfChange adds the addresses of nodes joining the node list (the
+// meta group's members) to the transport and the address book. A node that
+// leaves keeps its addresses: it is still a replica of data shards until
+// the rebalancer has moved them away, and every group shares the transport,
+// so cutting it off would stall those shards (and with them the
+// rebalancing that drains it). Sending to it after it shut down just fails.
 func (n *Node) onMetaConfChange(change raft.ConfChange, committed bool) {
 	switch {
-	case change.Type == raft.ConfRemove && committed:
-		if change.Node != n.config.ID {
-			n.transport.RemovePeer(change.Node)
-			n.addrs.remove(change.Node)
-		}
 	case change.Type != raft.ConfRemove:
 		// Reachable as soon as the change is in the log: the leader
 		// replicates to a new learner before the change commits.

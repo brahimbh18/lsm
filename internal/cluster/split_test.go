@@ -60,6 +60,10 @@ func (c *testCluster) waitForShards(n int, timeout time.Duration) shard.Map {
 		}
 		time.Sleep(20 * time.Millisecond)
 	}
+	for id, node := range c.nodes {
+		mine, err := node.shardMap()
+		c.t.Logf("node %d: %d shards, err %v, validate %v", id, len(mine.Shards), err, mine.Validate())
+	}
 	c.t.Fatalf("the shard map did not reach %d valid shards", n)
 	return shard.Map{}
 }

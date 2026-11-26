@@ -144,6 +144,14 @@ func (s *Server) Serve(ln net.Listener) error {
 		select {
 		case s.sem <- struct{}{}:
 			s.mu.Lock()
+			if s.stopping.Load() {
+				// Accepted as Shutdown began: Shutdown may already be
+				// waiting for active connections, so this one must not start.
+				s.mu.Unlock()
+				<-s.sem
+				_ = conn.Close()
+				continue
+			}
 			s.conns[conn] = struct{}{}
 			s.active.Add(1)
 			s.mu.Unlock()

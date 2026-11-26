@@ -88,6 +88,9 @@ func (n *Node) endSeeding(child uint64) {
 // replica if this node has none:
 //
 //	SHARD INFO <id>                          range, key count, middle key, members
+//	SHARD MEMBERS <id>                       the group's members (cheap)
+//	SHARD ADD <id> <node>                    add a replica (learner, then promoted)
+//	SHARD REMOVE <id> <node>                 remove a replica
 //	SHARD SPLIT <id> <hex key> <child> <peers comma-separated>
 func (r router) ShardCommand(args [][]byte) (string, error) {
 	if len(args) < 2 {
@@ -97,7 +100,7 @@ func (r router) ShardCommand(args [][]byte) (string, error) {
 	if err != nil {
 		return "", respError("ERR shard ID must be a number")
 	}
-	g := r.n.group(id)
+	g := r.local(id)
 	if g == nil {
 		m, err := r.n.shardMap()
 		if err != nil {
@@ -112,6 +115,25 @@ func (r router) ShardCommand(args [][]byte) (string, error) {
 	switch strings.ToUpper(string(args[0])) {
 	case "INFO":
 		return g.store.Info()
+	case "MEMBERS":
+		return g.store.ShardMembers()
+	case "ADD", "REMOVE":
+		if len(args) != 3 {
+			return "", respError("ERR usage: SHARD ADD|REMOVE <id> <node>")
+		}
+		node, err := strconv.ParseUint(string(args[2]), 10, 64)
+		if err != nil || node == 0 {
+			return "", respError("ERR node ID must be a positive number")
+		}
+		if strings.EqualFold(string(args[0]), "ADD") {
+			err = g.store.AddReplica(raft.NodeID(node))
+		} else {
+			err = g.store.RemoveReplica(raft.NodeID(node))
+		}
+		if err != nil {
+			return "", err
+		}
+		return "OK", nil
 	case "SPLIT":
 		if len(args) != 5 {
 			return "", respError("ERR usage: SHARD SPLIT <id> <hex key> <child> <peers>")

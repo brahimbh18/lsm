@@ -49,7 +49,7 @@ func New(seeds ...string) *Client {
 // Do sends one command, following redirects and retrying transient failures.
 func (c *Client) Do(args ...string) (Reply, error) {
 	deadline := time.Now().Add(c.Timeout)
-	attempt := 0
+	attempt, retries := 0, 0
 	addr := c.start(attempt)
 	for time.Now().Before(deadline) {
 		reply, err := roundTrip(addr, args)
@@ -67,6 +67,13 @@ func (c *Client) Do(args ...string) (Reply, error) {
 			}
 			addr = fields[2]
 		case reply.Kind == '-' && strings.HasPrefix(reply.Text, "TRYAGAIN"):
+			// Retry, moving on to another node now and then: this one may
+			// stay unable to help (for example a replica still catching up).
+			retries++
+			if retries%3 == 0 {
+				attempt++
+				addr = c.start(attempt)
+			}
 			time.Sleep(20 * time.Millisecond)
 		default:
 			c.mu.Lock()

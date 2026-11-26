@@ -185,6 +185,28 @@ func (s *Store) Split(key []byte, child uint64, peers []raft.NodeID) error {
 	return s.translate(s.node.Propose(ctx, command.Encode()))
 }
 
+// ShardMembers reports the group's members as its leader sees them
+// ("voters:…", "learners:…", "leader:…"). On a follower it redirects.
+func (s *Store) ShardMembers() (string, error) {
+	status := s.node.Status()
+	if status.State != raft.Leader {
+		return "", s.translate(&raftnode.NotLeaderError{Leader: status.Leader})
+	}
+	return fmt.Sprintf("voters:%s\r\nlearners:%s\r\nleader:%d\r\n",
+		joinIDs(status.Voters), joinIDs(status.Learners), status.ID), nil
+}
+
+// AddReplica adds a node to this shard's group as a learner (promoted by the
+// leader once caught up). Its addresses come from the meta group.
+func (s *Store) AddReplica(node raft.NodeID) error {
+	return s.changeMembers(raft.ConfChange{Type: raft.ConfAddLearner, Node: node})
+}
+
+// RemoveReplica removes a node from this shard's group.
+func (s *Store) RemoveReplica(node raft.NodeID) error {
+	return s.changeMembers(raft.ConfChange{Type: raft.ConfRemove, Node: node})
+}
+
 func joinIDs(ids []raft.NodeID) string {
 	parts := make([]string, len(ids))
 	for index, id := range ids {

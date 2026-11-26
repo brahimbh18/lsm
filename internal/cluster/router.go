@@ -55,10 +55,27 @@ func (r router) route(key []byte) (*group, error) {
 	if !ok {
 		return nil, respError("TRYAGAIN the shard map is not ready yet")
 	}
-	if g := r.n.group(descriptor.ID); g != nil {
+	if g := r.local(descriptor.ID); g != nil {
 		return g, nil
 	}
 	return nil, r.redirect(descriptor)
+}
+
+// local returns this node's replica of a shard if it can usefully take a
+// request. A replica that is not a voter and knows no leader (a new replica
+// still catching up) can neither serve nor redirect to the leader, so the
+// request is better sent to another replica. A voter with no leader is
+// mid-election: it answers TRYAGAIN until one is chosen.
+func (r router) local(id uint64) *group {
+	g := r.n.group(id)
+	if g == nil {
+		return nil
+	}
+	status := g.node.Status()
+	if status.Leader != raft.None || slices.Contains(status.Voters, r.n.config.ID) {
+		return g
+	}
+	return nil
 }
 
 // redirect sends the client to another replica of the shard: a random one,
@@ -126,7 +143,8 @@ func (e respError) RESP() string  { return string(e) }
 // coordinate runs on every node and acts only on the meta group's leader.
 // It creates the first shard when the map is empty (the whole key space in
 // one group, replicated on up to Config.Replicas meta voters), then keeps
-// the map in line with splits (see reconcileSplits).
+// groups and map in line: replica placement (reconcileReplicas) and splits
+// (reconcileSplits).
 func (n *Node) coordinate() {
 	defer n.background.Done()
 	ticker := time.NewTicker(n.config.TickInterval)
@@ -149,7 +167,10 @@ func (n *Node) coordinate() {
 		if len(m.Shards) > 0 {
 			// Every few ticks: record finished splits, start needed ones.
 			rounds++
-			if n.config.SplitKeys > 0 && rounds%5 == 0 {
+			if rounds%5 == 0 {
+				n.reconcileReplicas(m)
+			}
+			if n.config.SplitKeys > 0 && rounds%5 == 2 {
 				n.reconcileSplits(m)
 			}
 			continue
