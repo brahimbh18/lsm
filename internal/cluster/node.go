@@ -1,10 +1,15 @@
-// Package cluster assembles one complete replicated node: the LSM engine,
-// the key-value state machine, the TCP transport, the Raft runtime, and the
-// RESP server for clients.
+// Package cluster assembles one complete node of a sharded, replicated
+// cluster. A node hosts several Raft groups over one transport:
 //
-//	clients ─RESP─► server ─► kv.Store ─► raftnode.Node ─► transport ─► peers
-//	                                          │
-//	                                          └─► kv.Machine ─► engine.DB
+//   - the meta group (group 0), on every node: the shard map and the node
+//     list (its members);
+//
+//   - one data group per shard this node holds a replica of, each with its
+//     own Raft log and LSM engine under <data-dir>/groups/<id>.
+//
+//     clients ─RESP─► server ─► router ─► shard's kv.Store ─► raftnode.Node ─► transport ─► peers
+//     │
+//     └─► kv.Machine ─► engine.DB
 package cluster
 
 import (
@@ -14,18 +19,17 @@ import (
 	"log"
 	"maps"
 	"net"
-	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 
-	"lsm/internal/engine"
 	"lsm/internal/kv"
 	"lsm/internal/raft"
 	"lsm/internal/raftnode"
 	"lsm/internal/server"
+	"lsm/internal/shard"
 	"lsm/internal/transport"
 )
 
@@ -55,8 +59,18 @@ type Config struct {
 	// elections, until a member runs CLUSTER ADD for it. RaftAddrs and
 	// ClientAddrs must still list it and at least the current members.
 	Join bool
-	Logf func(format string, args ...any)
+	// Replicas is how many replicas each shard gets (default
+	// DefaultReplicas, fewer if the cluster has fewer nodes).
+	Replicas int
+	Logf     func(format string, args ...any)
 }
+
+// metaGroup is the Raft group holding the shard map and the node list.
+const metaGroup = shard.MetaGroup
+
+// DefaultReplicas is how many replicas each shard gets (fewer if the
+// cluster has fewer nodes).
+const DefaultReplicas = 3
 
 // Node is a running cluster node.
 type Node struct {
@@ -64,12 +78,22 @@ type Node struct {
 	// addrs is the live address book: the flags, then the addresses stored
 	// by membership changes, updated as changes are saved and applied.
 	addrs     *addressBook
-	machine   *kv.Machine
 	transport *transport.Transport
-	raft      *raftnode.Node
+	meta      *group
 	listener  net.Listener
 	server    *server.Server
 	served    chan error
+
+	groupsMu sync.RWMutex
+	groups   map[uint64]*group // data groups hosted here
+
+	mapMu      sync.Mutex
+	cachedMap  shard.Map
+	mapApplied uint64
+	mapLoaded  bool
+
+	stop       chan struct{}
+	background sync.WaitGroup
 }
 
 // Start opens and starts every part of the node.
@@ -83,6 +107,9 @@ func Start(config Config) (n *Node, err error) {
 	if config.Logf == nil {
 		config.Logf = log.Printf
 	}
+	if config.Replicas <= 0 {
+		config.Replicas = DefaultReplicas
+	}
 	if config.RaftListen == "" {
 		config.RaftListen, err = listenAddr(config.RaftAddrs[config.ID])
 		if err != nil {
@@ -95,93 +122,128 @@ func Start(config Config) (n *Node, err error) {
 			return nil, err
 		}
 	}
-	n = &Node{config: config, served: make(chan error, 1)}
+	n = &Node{config: config, served: make(chan error, 1), groups: make(map[uint64]*group), stop: make(chan struct{})}
 	defer func() {
 		if err != nil {
 			n.close()
 		}
 	}()
+	n.addrs = newAddressBook(config.RaftAddrs, config.ClientAddrs)
 
-	// The engine needs no per-write fsync: the Raft log is fsynced and the
-	// applied index is stored atomically with the data (see kv.Machine).
-	n.machine, err = kv.Open(filepath.Join(config.DataDir, "db"), engine.Options{SyncPolicy: engine.SyncPolicyNever})
+	peers := make(map[raft.NodeID]string)
+	for id, addr := range config.RaftAddrs {
+		if id != config.ID {
+			peers[id] = addr
+		}
+	}
+	n.transport, err = transport.Start(transport.Config{
+		ListenAddr: config.RaftListen, Peers: peers, Logf: config.Logf, Handler: n.deliver,
+	})
 	if err != nil {
 		return nil, err
 	}
 
-	n.addrs = newAddressBook(config.RaftAddrs, config.ClientAddrs)
-	stored, err := n.machine.Members()
+	// The meta group's initial voters: every listed node, or (joining)
+	// every listed node but this one. After a restart the members saved in
+	// its Raft log and snapshot take precedence.
+	var bootstrap []raft.NodeID
+	for id := range config.RaftAddrs {
+		if !config.Join || id != config.ID {
+			bootstrap = append(bootstrap, id)
+		}
+	}
+	n.meta, err = n.openGroup(metaGroup, bootstrap, n.onMetaConfChange)
+	if err != nil {
+		return nil, err
+	}
+	stored, err := n.meta.machine.Members()
 	if err != nil {
 		return nil, err
 	}
 	for id, context := range stored {
 		if raftAddr, clientAddr, ok := kv.ParseMemberContext(context); ok {
 			n.addrs.set(id, raftAddr, clientAddr)
-		}
-	}
-
-	var raftNode atomic.Pointer[raftnode.Node]
-	peers := make(map[raft.NodeID]string)
-	for id, addr := range n.addrs.raftAddrs() {
-		if id != config.ID {
-			peers[id] = addr
-		}
-	}
-	// The initial voters: every listed node, or (joining) every listed node
-	// but this one. After a restart the members saved in the Raft log and
-	// snapshot take precedence.
-	var ids []raft.NodeID
-	for id := range config.RaftAddrs {
-		if !config.Join || id != config.ID {
-			ids = append(ids, id)
-		}
-	}
-	n.transport, err = transport.Start(transport.Config{
-		ListenAddr: config.RaftListen, Peers: peers, Logf: config.Logf,
-		Handler: func(group uint64, m raft.Message) {
-			if node := raftNode.Load(); node != nil && group == 0 {
-				node.Step(m)
+			if id != config.ID {
+				n.transport.SetPeer(id, raftAddr)
 			}
-		},
-	})
-	if err != nil {
+		}
+	}
+	if err := n.openGroupsOnDisk(); err != nil {
 		return nil, err
 	}
-	n.raft, err = raftnode.Start(raftnode.Config{
-		ID: config.ID, Peers: ids, Dir: filepath.Join(config.DataDir, "raft"),
-		TickInterval: config.TickInterval, Transport: n.transport.Group(0), StateMachine: n.machine,
-		SnapshotEvery: config.SnapshotEvery,
-		OnConfChange: func(change raft.ConfChange, committed bool) {
-			switch {
-			case change.Type == raft.ConfRemove && committed:
-				if change.Node != config.ID {
-					n.transport.RemovePeer(change.Node)
-					n.addrs.remove(change.Node)
-				}
-			case change.Type != raft.ConfRemove:
-				// Reachable as soon as the change is in the log: the leader
-				// replicates to a new learner before the change commits.
-				if raftAddr, clientAddr, ok := kv.ParseMemberContext(change.Context); ok {
-					n.addrs.set(change.Node, raftAddr, clientAddr)
-					if change.Node != config.ID {
-						n.transport.SetPeer(change.Node, raftAddr)
-					}
-				}
-			}
-		},
-	})
-	if err != nil {
-		return nil, err
-	}
-	raftNode.Store(n.raft)
 
 	n.listener, err = net.Listen("tcp", config.ClientListen)
 	if err != nil {
 		return nil, err
 	}
-	n.server = server.New(kv.NewStore(n.raft, n.machine, n.addrs.clientAddr), server.DefaultConfig)
+	n.server = server.New(router{n: n}, server.DefaultConfig)
 	go func() { n.served <- n.server.Serve(n.listener) }()
+	n.background.Add(2)
+	go n.manageReplicas()
+	go n.coordinate()
 	return n, nil
+}
+
+// onMetaConfChange keeps the transport and the address book in line with
+// the node list (the meta group's members).
+func (n *Node) onMetaConfChange(change raft.ConfChange, committed bool) {
+	switch {
+	case change.Type == raft.ConfRemove && committed:
+		if change.Node != n.config.ID {
+			n.transport.RemovePeer(change.Node)
+			n.addrs.remove(change.Node)
+		}
+	case change.Type != raft.ConfRemove:
+		// Reachable as soon as the change is in the log: the leader
+		// replicates to a new learner before the change commits.
+		if raftAddr, clientAddr, ok := kv.ParseMemberContext(change.Context); ok {
+			n.addrs.set(change.Node, raftAddr, clientAddr)
+			if change.Node != n.config.ID {
+				n.transport.SetPeer(change.Node, raftAddr)
+			}
+		}
+	}
+}
+
+// deliver hands an incoming message to its group's replica here. A message
+// for a shard this node should host but has not started yet starts it.
+func (n *Node) deliver(groupID uint64, m raft.Message) {
+	if groupID == metaGroup {
+		if n.meta != nil {
+			n.meta.node.Step(m)
+		}
+		return
+	}
+	g := n.group(groupID)
+	if g == nil && n.meta != nil {
+		if m, err := n.shardMap(); err == nil {
+			if descriptor, ok := m.Get(groupID); ok && slices.Contains(descriptor.Replicas, n.config.ID) {
+				g, _ = n.startGroup(groupID, descriptor.Bootstrap)
+			}
+		}
+	}
+	if g != nil {
+		g.node.Step(m)
+	}
+}
+
+// group returns the data group with the given ID, if hosted here.
+func (n *Node) group(id uint64) *group {
+	n.groupsMu.RLock()
+	defer n.groupsMu.RUnlock()
+	return n.groups[id]
+}
+
+// hostedGroups lists the data groups hosted here, by ID.
+func (n *Node) hostedGroups() []*group {
+	n.groupsMu.RLock()
+	defer n.groupsMu.RUnlock()
+	groups := make([]*group, 0, len(n.groups))
+	for _, g := range n.groups {
+		groups = append(groups, g)
+	}
+	slices.SortFunc(groups, func(a, b *group) int { return int(a.id) - int(b.id) })
+	return groups
 }
 
 // ClientAddr is the address the RESP server listens on.
@@ -189,13 +251,21 @@ func (n *Node) ClientAddr() string {
 	return n.listener.Addr().String()
 }
 
-// Raft returns the node's Raft runtime (for status and tests).
+// Raft returns the node's meta-group Raft runtime (for status and tests).
 func (n *Node) Raft() *raftnode.Node {
-	return n.raft
+	return n.meta.node
 }
 
-// Stop stops accepting clients, then stops Raft, the transport, and the
-// engine, in that order.
+// Shard returns this node's replica of a data shard, or nil.
+func (n *Node) Shard(id uint64) *raftnode.Node {
+	if g := n.group(id); g != nil {
+		return g.node
+	}
+	return nil
+}
+
+// Stop stops accepting clients, then the background loops, every group,
+// and the transport, in that order.
 func (n *Node) Stop() error {
 	return n.close()
 }
@@ -217,14 +287,16 @@ func (n *Node) close() error {
 			}
 		}
 	}
-	if n.raft != nil {
-		errs = append(errs, n.raft.Stop())
+	close(n.stop)
+	n.background.Wait()
+	for _, g := range n.hostedGroups() {
+		errs = append(errs, g.close())
+	}
+	if n.meta != nil {
+		errs = append(errs, n.meta.close())
 	}
 	if n.transport != nil {
 		errs = append(errs, n.transport.Close())
-	}
-	if n.machine != nil {
-		errs = append(errs, n.machine.Close())
 	}
 	return errors.Join(errs...)
 }

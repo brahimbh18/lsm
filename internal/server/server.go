@@ -32,6 +32,12 @@ type ClusterAdmin interface {
 	Members() string
 }
 
+// ShardLister is implemented by sharded stores; SHARDS returns the shard
+// map, one shard per line.
+type ShardLister interface {
+	Shards() string
+}
+
 // StatusReporter is implemented by stores that can describe themselves; the
 // STATUS command returns the text as a bulk string ("field:value" lines).
 type StatusReporter interface {
@@ -211,6 +217,12 @@ func (s *Server) dispatch(cmd protocol.Command, out []byte) ([]byte, bool) {
 	switch name {
 	case "CLUSTER":
 		return s.cluster(cmd, out), false
+	case "SHARDS":
+		lister, ok := s.store.(ShardLister)
+		if !ok {
+			return protocol.Error(out, []byte("ERR SHARDS is not available on this server")), false
+		}
+		return protocol.Bulk(out, []byte(lister.Shards())), false
 	case "STATUS":
 		reporter, ok := s.store.(StatusReporter)
 		if !ok {

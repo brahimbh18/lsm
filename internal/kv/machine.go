@@ -189,6 +189,28 @@ func (m *Machine) Members() (map[raft.NodeID][]byte, error) {
 	return members, it.Err()
 }
 
+// Scan calls fn for every client key in [start, end) in key order (nil end:
+// no upper bound), skipping the reserved keys, holding the machine's lock so
+// a snapshot restore cannot swap the database mid-scan.
+func (m *Machine) Scan(start, end []byte, fn func(key, value []byte) error) error {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	it, err := m.db.Scan(start, end)
+	if err != nil {
+		return err
+	}
+	defer it.Close()
+	for it.Next() {
+		if bytes.HasPrefix(it.Key(), []byte(ReservedPrefix)) {
+			continue
+		}
+		if err := fn(it.Key(), it.Value()); err != nil {
+			return err
+		}
+	}
+	return it.Err()
+}
+
 // Get reads a key from this node's copy. It does not check that the copy is
 // up to date; linearizable reads (step 10) wait for the applied index first.
 func (m *Machine) Get(key []byte) ([]byte, bool, error) {

@@ -74,18 +74,20 @@ func (c *testCluster) stop(id raft.NodeID) {
 	delete(c.nodes, id)
 }
 
+// leader returns the node leading shard 1 (the first data shard), waiting
+// for the shard map and the shard's election.
 func (c *testCluster) leader() raft.NodeID {
 	c.t.Helper()
-	deadline := time.Now().Add(5 * time.Second)
+	deadline := time.Now().Add(10 * time.Second)
 	for time.Now().Before(deadline) {
 		for id, node := range c.nodes {
-			if node.Raft().Status().State == raft.Leader {
+			if g := node.Shard(1); g != nil && g.Status().State == raft.Leader {
 				return id
 			}
 		}
 		time.Sleep(5 * time.Millisecond)
 	}
-	c.t.Fatal("no leader")
+	c.t.Fatal("no leader for shard 1")
 	return raft.None
 }
 
@@ -279,18 +281,18 @@ func TestLaggingNodeCatchesUpFromASnapshotOverRESP(t *testing.T) {
 	}
 	c.start(lagging)
 	deadline := time.Now().Add(5 * time.Second)
-	for c.nodes[lagging].Raft().Status().Applied < c.nodes[leader].Raft().Status().Commit {
+	for c.nodes[lagging].Shard(1) == nil || c.nodes[lagging].Shard(1).Status().Applied < c.nodes[leader].Shard(1).Status().Commit {
 		if time.Now().After(deadline) {
-			t.Fatalf("lagging node did not catch up: %+v", c.nodes[lagging].Raft().Status())
+			t.Fatal("lagging node did not catch up")
 		}
 		time.Sleep(5 * time.Millisecond)
 	}
-	if c.nodes[lagging].Raft().Status().SnapshotIndex == 0 {
+	if c.nodes[lagging].Shard(1).Status().SnapshotIndex == 0 {
 		t.Fatal("lagging node caught up without a snapshot")
 	}
 	// Its own engine holds every write, restored from the snapshot.
 	for index := range 100 {
-		value, ok, err := c.nodes[lagging].machine.Get(fmt.Appendf(nil, "k%d", index))
+		value, ok, err := c.nodes[lagging].group(1).machine.Get(fmt.Appendf(nil, "k%d", index))
 		if err != nil || !ok || string(value) != fmt.Sprint("v", index) {
 			t.Fatalf("caught-up node: Get(k%d) = %q, %v, %v", index, value, ok, err)
 		}
@@ -347,8 +349,9 @@ func TestAddAndRemoveNodesOverRESP(t *testing.T) {
 		}
 	}
 	waitVoters(4, []raft.NodeID{1, 2, 3, 4}) // promoted once caught up
-	if value, ok, _ := c.nodes[4].machine.Get([]byte("before")); !ok || string(value) != "join" {
-		t.Fatalf("new node's copy: %q, %v", value, ok)
+	// Node 4 hosts no shard yet (rebalancing comes later), but it routes.
+	if reply := doFollowingRedirects(t, c.clientAddrs[4], "GET", "before"); reply != "$join" {
+		t.Fatalf("GET through the new node = %q", reply)
 	}
 	if reply := doFollowingRedirects(t, any, "CLUSTER", "MEMBERS"); !strings.Contains(reply, "4 voter "+c.clientAddrs[4]) &&
 		!strings.Contains(reply, "4 leader "+c.clientAddrs[4]) {
@@ -371,5 +374,54 @@ func TestAddAndRemoveNodesOverRESP(t *testing.T) {
 	waitVoters(4, []raft.NodeID{2, 3, 4})
 	if reply := doFollowingRedirects(t, c.clientAddrs[4], "GET", "after"); reply != "$remove" {
 		t.Fatalf("GET after restarting the new node = %q", reply)
+	}
+}
+
+func TestShardOnThreeOfFiveNodesIsReachableFromAll(t *testing.T) {
+	c := newTestCluster(t, 5)
+	c.leader()
+	var hosts, others []raft.NodeID
+	for _, id := range c.ids {
+		if c.nodes[id].Shard(1) != nil {
+			hosts = append(hosts, id)
+		} else {
+			others = append(others, id)
+		}
+	}
+	if len(hosts) != 3 {
+		t.Fatalf("shard 1 is hosted on %v, want 3 replicas", hosts)
+	}
+	shards := doFollowingRedirects(t, c.clientAddrs[1], "SHARDS")
+	if !strings.HasPrefix(shards, "$shard 1 [\"\", ∞) replicas ") {
+		t.Fatalf("SHARDS = %q", shards)
+	}
+	// Every node, replica or not, serves every key (non-replicas redirect).
+	for index, id := range c.ids {
+		key := fmt.Sprint("key-", index)
+		if reply := doFollowingRedirects(t, c.clientAddrs[id], "SET", key, "v"); reply != "+OK" {
+			t.Fatalf("SET through node %d = %q", id, reply)
+		}
+	}
+	for _, id := range others {
+		for index := range c.ids {
+			if reply := doFollowingRedirects(t, c.clientAddrs[id], "GET", fmt.Sprint("key-", index)); reply != "$v" {
+				t.Fatalf("GET through non-replica node %d = %q", id, reply)
+			}
+		}
+	}
+	// Groups come back from disk after a restart of every node.
+	for _, id := range c.ids {
+		c.stop(id)
+	}
+	for _, id := range c.ids {
+		c.start(id)
+	}
+	for _, id := range hosts {
+		if c.nodes[id].Shard(1) == nil {
+			t.Fatalf("node %d did not reopen shard 1 from disk", id)
+		}
+	}
+	if reply := doFollowingRedirects(t, c.clientAddrs[others[0]], "GET", "key-0"); reply != "$v" {
+		t.Fatalf("GET after restart = %q", reply)
 	}
 }
