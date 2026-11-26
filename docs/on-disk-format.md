@@ -414,7 +414,8 @@ Only after step 4 may the engine delete WALs or compaction inputs.
  inputs: 000005.sst (L0), 000006.sst (L1)
         │
         ▼
- 1. merge (newest sequence per key wins; tombstones dropped only at the bottom level) → write 000008.sst
+ 1. merge (newest sequence per key wins; tombstones dropped only at the bottom level)
+    → write output files of about TargetFileSize each (000008.sst, 000009.sst, ...)
         │
         ▼
  2. WriteManifest: remove 5 and 6, add {id 8, level 1}

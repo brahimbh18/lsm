@@ -9,6 +9,9 @@ import (
 
 const DefaultMemTableMaxSize = 16 * 1024 * 1024 // 16 MiB
 
+// DefaultTargetFileSize matches RocksDB's default target file size.
+const DefaultTargetFileSize = 64 * 1024 * 1024 // 64 MiB
+
 type DebugLogger interface {
 	Printf(format string, args ...any)
 }
@@ -66,4 +69,8 @@ type Options struct {
 	// TableCacheSize is how many SSTables Get keeps open with their parsed
 	// index (default DefaultTableCacheSize).
 	TableCacheSize int
+	// TargetFileSize is the size at which compaction starts a new output
+	// file (default DefaultTargetFileSize), so each level is split into many
+	// files covering slices of the key range.
+	TargetFileSize int
 }

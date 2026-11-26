@@ -42,24 +42,26 @@ type sstableStorage interface {
 type compactableStorage interface {
 	sstableStorage
 	OpenTable(uint64) (*storage.Table, error)
+	CreateTable() (*storage.PendingTable, error)
 	Delete(uint64) error
 }
 
 type FlushStats struct {
-	RecordsWritten     int
-	BytesWritten       int64
-	MemTablesCreated   int
-	MemTablesFrozen    int
-	MemTablesFlushed   int
-	L0SSTablesCreated  int
-	SSTableBytes       int64
-	TotalSSTableBlocks int
-	FlushDuration      time.Duration
-	Compactions        int
-	CompactionDuration time.Duration
-	WriteGroups        int
-	QueueWaits         int
-	QueueWaitDuration  time.Duration
+	RecordsWritten         int
+	BytesWritten           int64
+	MemTablesCreated       int
+	MemTablesFrozen        int
+	MemTablesFlushed       int
+	L0SSTablesCreated      int
+	SSTableBytes           int64
+	TotalSSTableBlocks     int
+	FlushDuration          time.Duration
+	Compactions            int
+	CompactionDuration     time.Duration
+	CompactionBytesWritten int64
+	WriteGroups            int
+	QueueWaits             int
+	QueueWaitDuration      time.Duration
 }
 
 type DB struct {
@@ -95,14 +97,17 @@ type DB struct {
 	tableRefsCond    *sync.Cond
 	tablesDir        string
 	compaction       compaction.CompactionPolicy
-	stats            FlushStats
-	options          Options
-	walSyncer        walSyncer
-	closed           bool
-	lastSequence     uint64
-	flushPending     int
-	newStateHook     func(uint64, *wal.WAL) (*memTableState, error)
-	appendEntryHook  func(*wal.WAL, memtable.Entry) error
+	// compactionPointers holds, per level, the largest key of the file last
+	// compacted from it, so the next compaction picks the following file.
+	compactionPointers map[int][]byte
+	stats              FlushStats
+	options            Options
+	walSyncer          walSyncer
+	closed             bool
+	lastSequence       uint64
+	flushPending       int
+	newStateHook       func(uint64, *wal.WAL) (*memTableState, error)
+	appendEntryHook    func(*wal.WAL, memtable.Entry) error
 }
 
 func (db *DB) log(level int, format string, args ...any) {

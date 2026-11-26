@@ -29,6 +29,9 @@ func Open(options Options) (*DB, error) {
 	if options.TableCacheSize <= 0 {
 		options.TableCacheSize = DefaultTableCacheSize
 	}
+	if options.TargetFileSize <= 0 {
+		options.TargetFileSize = DefaultTargetFileSize
+	}
 	if options.SyncPolicy < SyncPolicyAlways || options.SyncPolicy > SyncPolicyNever {
 		return nil, fmt.Errorf("unknown WAL sync policy %d", options.SyncPolicy)
 	}
@@ -74,15 +77,16 @@ func Open(options Options) (*DB, error) {
 	nextID := maxWALID + 1
 
 	db := &DB{
-		flushQueue:      make(chan *flushTask, 1),
-		compactionQueue: make(chan struct{}, 1),
-		flushDone:       make(chan struct{}, 1),
-		flushStorage:    nil,
-		nextMemtableID:  nextID,
-		options:         options,
-		tablesDir:       tablesDir,
-		compaction:      options.CompactionPolicy,
-		tableRefs:       make(map[uint64]int),
+		flushQueue:         make(chan *flushTask, 1),
+		compactionQueue:    make(chan struct{}, 1),
+		flushDone:          make(chan struct{}, 1),
+		flushStorage:       nil,
+		nextMemtableID:     nextID,
+		options:            options,
+		tablesDir:          tablesDir,
+		compaction:         options.CompactionPolicy,
+		tableRefs:          make(map[uint64]int),
+		compactionPointers: make(map[int][]byte),
 	}
 	tableStore, err := storage.NewStorage(tablesDir)
 	if err != nil {

@@ -95,6 +95,12 @@ func (w *Writer) Add(entry memtable.Entry) error {
 	return nil
 }
 
+// Size returns about how large the table would be if finished now: bytes
+// written so far plus the pending block and index.
+func (w *Writer) Size() uint64 {
+	return w.offset + uint64(len(w.block)+len(w.index))
+}
+
 // Finish writes the last block, the index, and the footer.
 func (w *Writer) Finish() (Summary, error) {
 	if w.finished {

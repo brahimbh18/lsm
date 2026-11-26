@@ -5,6 +5,7 @@ import (
 	"container/heap"
 	"errors"
 
+	"lsm/internal/memtable"
 	"lsm/internal/storage/sstable"
 )
 
@@ -61,7 +62,7 @@ func SelectCompaction(level int, source, next []SSTableMeta) (selected, overlapp
 // bottommost level, where no older version of the key can exist below it.
 // Memory use is one block per input plus the writer's block, independent of
 // how large the inputs are.
-func Merge(w *sstable.Writer, dropTombstones bool, inputs ...*sstable.Iterator) error {
+func Merge(w Sink, dropTombstones bool, inputs ...*sstable.Iterator) error {
 	queue := make(mergeQueue, 0, len(inputs))
 	for _, input := range inputs {
 		if input.Next() {
@@ -96,6 +97,12 @@ func Merge(w *sstable.Writer, dropTombstones bool, inputs ...*sstable.Iterator) 
 		}
 	}
 	return nil
+}
+
+// Sink receives merged entries in key order. An *sstable.Writer is a Sink;
+// the engine also uses one that splits output across several files.
+type Sink interface {
+	Add(memtable.Entry) error
 }
 
 // mergeQueue is a min-heap of iterators ordered by current key, with the

@@ -65,27 +65,71 @@ func (s *Storage) WriteWithInfo(table *sstable.SSTable) (WriteResult, error) {
 // entries to the writer in key order. Only one block and the index are held
 // in memory, whatever the table size.
 func (s *Storage) WriteTable(fill func(*sstable.Writer) error) (WriteResult, sstable.Summary, error) {
-	var summary sstable.Summary
-	result, err := s.writeFile(func(out io.Writer) (uint64, error) {
-		writer := sstable.NewWriter(out)
-		if err := fill(writer); err != nil {
-			return 0, err
-		}
-		var err error
-		summary, err = writer.Finish()
-		return summary.Size, err
-	})
+	table, err := s.CreateTable()
+	if err != nil {
+		return WriteResult{}, sstable.Summary{}, err
+	}
+	if err := fill(table.Writer); err != nil {
+		table.Abort()
+		return WriteResult{}, sstable.Summary{}, err
+	}
+	return table.Finish()
+}
+
+// PendingTable is an SSTable file being written. Add entries through Writer,
+// then call Finish to complete it or Abort to discard it.
+type PendingTable struct {
+	Writer *sstable.Writer
+	file   *pendingFile
+}
+
+// CreateTable allocates an ID and creates a new SSTable file for streaming.
+func (s *Storage) CreateTable() (*PendingTable, error) {
+	file, err := s.createFile()
+	if err != nil {
+		return nil, err
+	}
+	return &PendingTable{Writer: sstable.NewWriter(file.buffered), file: file}, nil
+}
+
+// ID returns the table's ID.
+func (t *PendingTable) ID() uint64 {
+	return t.file.id
+}
+
+// Finish writes the index and footer, then flushes, syncs, and closes the
+// file. On error the file is removed.
+func (t *PendingTable) Finish() (WriteResult, sstable.Summary, error) {
+	summary, err := t.Writer.Finish()
+	if err != nil {
+		t.file.abort()
+		return WriteResult{}, sstable.Summary{}, err
+	}
+	result, err := t.file.finish(summary.Size)
 	if err != nil {
 		return WriteResult{}, sstable.Summary{}, err
 	}
 	return result, summary, nil
 }
 
-// writeFile allocates an ID, creates its file, writes it through a buffer,
-// syncs, and closes it. The ID is taken before writing, so concurrent writers
-// (flush and compaction) do not wait for each other. On any error the partial
-// file is removed; its ID is not reused.
-func (s *Storage) writeFile(write func(io.Writer) (uint64, error)) (WriteResult, error) {
+// Abort closes and removes the file.
+func (t *PendingTable) Abort() {
+	t.file.abort()
+}
+
+// pendingFile is a new table file being written through a buffer.
+type pendingFile struct {
+	id       uint64
+	path     string
+	file     *os.File
+	buffered *bufio.Writer
+	start    time.Time
+}
+
+// createFile allocates an ID and creates its file. The ID is taken before
+// writing, so concurrent writers (flush and compaction) do not wait for each
+// other; an ID whose write fails is not reused.
+func (s *Storage) createFile() (*pendingFile, error) {
 	s.mu.Lock()
 	id := s.nextID
 	s.nextID++
@@ -94,40 +138,56 @@ func (s *Storage) writeFile(write func(io.Writer) (uint64, error)) (WriteResult,
 	path := s.tablePath(id)
 	file, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0644)
 	if err != nil {
-		return WriteResult{}, err
+		return nil, err
 	}
-	fail := func(err error) (WriteResult, error) {
-		_ = file.Close()
-		_ = os.Remove(path)
-		return WriteResult{}, err
-	}
+	return &pendingFile{
+		id: id, path: path, file: file,
+		buffered: bufio.NewWriterSize(file, writeBufferSize), start: time.Now(),
+	}, nil
+}
 
-	writeStart := time.Now()
-	buffered := bufio.NewWriterSize(file, writeBufferSize)
-	size, err := write(buffered)
-	if err != nil {
-		return fail(err)
+// finish flushes, syncs, and closes the file; on error it removes it.
+func (p *pendingFile) finish(size uint64) (WriteResult, error) {
+	if err := p.buffered.Flush(); err != nil {
+		p.abort()
+		return WriteResult{}, err
 	}
-	if err := buffered.Flush(); err != nil {
-		return fail(err)
-	}
-	writeTime := time.Since(writeStart)
+	writeTime := time.Since(p.start)
 	syncStart := time.Now()
-	if err := file.Sync(); err != nil {
-		return fail(err)
+	if err := p.file.Sync(); err != nil {
+		p.abort()
+		return WriteResult{}, err
 	}
 	syncTime := time.Since(syncStart)
 	closeStart := time.Now()
-	if err := file.Close(); err != nil {
-		_ = os.Remove(path)
+	if err := p.file.Close(); err != nil {
+		_ = os.Remove(p.path)
 		return WriteResult{}, err
 	}
 	closeTime := time.Since(closeStart)
-
 	return WriteResult{
-		ID: id, Path: path, Size: int64(size),
+		ID: p.id, Path: p.path, Size: int64(size),
 		WriteTime: writeTime, SyncTime: syncTime, CloseTime: closeTime,
 	}, nil
+}
+
+func (p *pendingFile) abort() {
+	_ = p.file.Close()
+	_ = os.Remove(p.path)
+}
+
+// writeFile writes a whole file with write, then finishes it.
+func (s *Storage) writeFile(write func(io.Writer) (uint64, error)) (WriteResult, error) {
+	file, err := s.createFile()
+	if err != nil {
+		return WriteResult{}, err
+	}
+	size, err := write(file.buffered)
+	if err != nil {
+		file.abort()
+		return WriteResult{}, err
+	}
+	return file.finish(size)
 }
 
 // Read loads a whole SSTable into memory, for compaction and recovery.

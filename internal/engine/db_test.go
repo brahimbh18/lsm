@@ -700,6 +700,10 @@ func (g *compactionReadGate) WriteTable(fill func(*sstable.Writer) error) (stora
 	return g.inner.WriteTable(fill)
 }
 
+func (g *compactionReadGate) CreateTable() (*storage.PendingTable, error) {
+	return g.inner.CreateTable()
+}
+
 // OpenTable is used by compaction to open its input and then by Get. The
 // test starts compaction first; the first call pauses compaction and the
 // second pauses the reader, each until released.
@@ -2464,6 +2468,130 @@ func TestScanReportsCorruptBlock(t *testing.T) {
 	}
 	if !errors.Is(err, sstable.ErrChecksumMismatch) {
 		t.Fatalf("scan error = %v, want %v", err, sstable.ErrChecksumMismatch)
+	}
+}
+
+// levelTables returns the tables at level, sorted by smallest key.
+func levelTables(db *DB, level int) []storage.TableMeta {
+	db.mu.RLock()
+	defer db.mu.RUnlock()
+	var tables []storage.TableMeta
+	for _, table := range db.manifest.Tables {
+		if table.Level == level {
+			tables = append(tables, table)
+		}
+	}
+	sort.Slice(tables, func(i, j int) bool { return bytes.Compare(tables[i].Smallest, tables[j].Smallest) < 0 })
+	return tables
+}
+
+func openSplitTestDB(t *testing.T) *DB {
+	t.Helper()
+	db, err := Open(Options{DataDir: t.TempDir(), MemTableMaxSize: 64 << 10, TargetFileSize: 4 << 10, CompactionPolicy: neverCompact})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for index := range 2000 {
+		if err := db.Put(fmt.Appendf(nil, "key-%05d", index), bytes.Repeat([]byte{'v'}, 100)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := db.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	return db
+}
+
+func TestCompactionSplitsOutputIntoTargetSizedFiles(t *testing.T) {
+	db := openSplitTestDB(t)
+	defer db.Close()
+	compactOnce(t, db, compactL0)
+
+	tables := levelTables(db, 1)
+	if len(tables) < 20 {
+		t.Fatalf("L1 has %d files, want the ~230 KB output split into 4 KB files", len(tables))
+	}
+	for index, table := range tables {
+		if table.Size > 2*uint64(db.options.TargetFileSize) {
+			t.Fatalf("L1 file %06d is %d bytes, target %d", table.ID, table.Size, db.options.TargetFileSize)
+		}
+		if index > 0 && bytes.Compare(tables[index-1].Largest, table.Smallest) >= 0 {
+			t.Fatalf("L1 files %06d and %06d overlap", tables[index-1].ID, table.ID)
+		}
+	}
+	if got := len(scanAll(t, db, nil, nil)); got != 2000 {
+		t.Fatalf("scan after split compaction found %d keys, want 2000", got)
+	}
+}
+
+func TestCompactionPointerRotatesThroughLevel(t *testing.T) {
+	db := openSplitTestDB(t)
+	defer db.Close()
+	compactOnce(t, db, compactL0)
+	before := levelTables(db, 1)
+
+	// The first L1 -> L2 compaction moves the lowest file.
+	compactOnce(t, db, compactL1)
+	if moved := levelTables(db, 2); len(moved) != 1 || !bytes.Equal(moved[0].Smallest, before[0].Smallest) {
+		t.Fatalf("first L1 compaction moved %v, want the file starting at %q", moved, before[0].Smallest)
+	}
+
+	// New keys land at the low end of L1 again. Without a pointer the next
+	// compaction would pick them; with it, it continues after the last file.
+	if err := db.Put([]byte("key-00000-new"), []byte("value")); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	compactOnce(t, db, compactL0)
+	compactOnce(t, db, compactL1)
+	var found bool
+	for _, table := range levelTables(db, 2) {
+		found = found || bytes.Equal(table.Smallest, before[1].Smallest)
+	}
+	if !found {
+		t.Fatalf("second L1 compaction did not move the next file (starting at %q)", before[1].Smallest)
+	}
+}
+
+// failingCreateStorage fails the Nth CreateTable call.
+type failingCreateStorage struct {
+	compactableStorage
+	calls, failAt int
+}
+
+func (s *failingCreateStorage) CreateTable() (*storage.PendingTable, error) {
+	s.calls++
+	if s.calls == s.failAt {
+		return nil, errors.New("injected create failure")
+	}
+	return s.compactableStorage.CreateTable()
+}
+
+func TestFailedSplitCompactionRemovesItsOutputs(t *testing.T) {
+	db := openSplitTestDB(t)
+	defer db.Close()
+	db.mu.RLock()
+	manifestBefore := fmt.Sprint(db.manifest.Tables)
+	db.mu.RUnlock()
+	filesBefore, _ := filepath.Glob(filepath.Join(db.tablesDir, "*.sst"))
+
+	db.flushStorage = &failingCreateStorage{compactableStorage: db.flushStorage.(compactableStorage), failAt: 5}
+	db.compaction = compactL0
+	if _, err := db.compactOneTriggeredLevel(); err == nil {
+		t.Fatal("compaction succeeded despite the injected failure")
+	}
+	db.compaction = neverCompact
+	filesAfter, _ := filepath.Glob(filepath.Join(db.tablesDir, "*.sst"))
+	if len(filesAfter) != len(filesBefore) {
+		t.Fatalf("%d table files before, %d after a failed compaction", len(filesBefore), len(filesAfter))
+	}
+	db.mu.RLock()
+	manifestAfter := fmt.Sprint(db.manifest.Tables)
+	db.mu.RUnlock()
+	if manifestAfter != manifestBefore {
+		t.Fatal("manifest changed after a failed compaction")
 	}
 }
 
