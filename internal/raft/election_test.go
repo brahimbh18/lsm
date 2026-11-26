@@ -52,10 +52,10 @@ func TestSingleNodeElectsItself(t *testing.T) {
 	}
 }
 
-func TestElectionTimeoutStartsCampaign(t *testing.T) {
+func TestElectionTimeoutStartsPreVote(t *testing.T) {
 	node := newNode(t, 1, 1, 2, 3)
 	// The timeout is random in [10, 20): nothing may happen before tick 10,
-	// and the campaign must have started by tick 20.
+	// and the pre-vote must have started by tick 20.
 	for range 9 {
 		node.Tick()
 	}
@@ -66,17 +66,22 @@ func TestElectionTimeoutStartsCampaign(t *testing.T) {
 		node.Tick()
 	}
 	status := node.Status()
-	if status.State != Candidate || status.Term != 1 {
-		t.Fatalf("after 20 ticks: %+v, want candidate at term 1", status)
+	if status.State != PreCandidate || status.Term != 0 {
+		t.Fatalf("after 20 ticks: %+v, want pre-candidate still at term 0", status)
 	}
 	msgs := node.sent()
 	if len(msgs) != 2 {
-		t.Fatalf("sent %v, want one RequestVote to each of the 2 other nodes", msgs)
+		t.Fatalf("sent %v, want one PreVote to each of the 2 other nodes", msgs)
 	}
 	for _, m := range msgs {
-		if m.Type != MsgRequestVote || m.Term != 1 || m.From != 1 {
-			t.Fatalf("sent %v, want RequestVote at term 1", m)
+		if m.Type != MsgPreVote || m.Term != 1 || m.From != 1 {
+			t.Fatalf("sent %v, want PreVote for term 1", m)
 		}
+	}
+	// A majority of pre-votes starts the real election.
+	node.Step(Message{Type: MsgPreVoteResponse, From: 2, To: 1, Term: 1, Granted: true})
+	if status := node.Status(); status.State != Candidate || status.Term != 1 {
+		t.Fatalf("after a granted pre-vote: %+v, want candidate at term 1", status)
 	}
 }
 
@@ -226,8 +231,13 @@ func TestMinorityCannotElectLeader(t *testing.T) {
 			if nw.stableLeader(majority...) == None {
 				t.Fatalf("majority side has no leader: %v", nw.statuses())
 			}
-			// The minority kept timing out and starting elections, so its
-			// terms ran ahead. That is the disruption PreVote (step 6) fixes.
+			// With PreVote the minority's elections never get past the
+			// pre-vote, so its terms do not run ahead of the majority's.
+			for _, id := range minority {
+				if nw.nodes[id].Status().Term > nw.nodes[nw.stableLeader(majority...)].Status().Term {
+					t.Fatalf("minority node %d raised its term to %d", id, nw.nodes[id].Status().Term)
+				}
+			}
 		})
 	}
 }

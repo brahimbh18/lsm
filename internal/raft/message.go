@@ -29,6 +29,12 @@ const (
 	// leader has already compacted away: it carries the state machine's
 	// snapshot instead (InstallSnapshot in the paper).
 	MsgSnapshot
+	// MsgPreVote asks "would you vote for me in term Term?" without anyone
+	// changing term (PreVote, dissertation section 9.6). Term is the
+	// sender's current term + 1.
+	MsgPreVote
+	// MsgPreVoteResponse answers MsgPreVote; Granted says yes.
+	MsgPreVoteResponse
 )
 
 func (t MessageType) String() string {
@@ -43,6 +49,10 @@ func (t MessageType) String() string {
 		return "AppendEntriesResponse"
 	case MsgSnapshot:
 		return "Snapshot"
+	case MsgPreVote:
+		return "PreVote"
+	case MsgPreVoteResponse:
+		return "PreVoteResponse"
 	default:
 		return fmt.Sprintf("MessageType(%d)", int(t))
 	}
@@ -130,9 +140,9 @@ type Message struct {
 
 func (m Message) String() string {
 	switch m.Type {
-	case MsgRequestVote:
+	case MsgRequestVote, MsgPreVote:
 		return fmt.Sprintf("%s %d→%d term=%d last=(%d,%d)", m.Type, m.From, m.To, m.Term, m.LastLogIndex, m.LastLogTerm)
-	case MsgRequestVoteResponse:
+	case MsgRequestVoteResponse, MsgPreVoteResponse:
 		return fmt.Sprintf("%s %d→%d term=%d granted=%t", m.Type, m.From, m.To, m.Term, m.Granted)
 	case MsgAppendEntries:
 		return fmt.Sprintf("%s %d→%d term=%d prev=(%d,%d) entries=%d commit=%d",

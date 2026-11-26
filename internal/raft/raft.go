@@ -17,7 +17,7 @@
 // Implemented so far: leader election (step 1), log replication (step 2),
 // commitment with the election restriction (step 3), persistence with
 // restart from saved state (step 4), log compaction with snapshots (step 5),
-// and linearizable reads with ReadIndex (step 10).
+// PreVote (step 6), and linearizable reads with ReadIndex (step 10).
 package raft
 
 import (
@@ -46,6 +46,9 @@ const (
 	// Leader won the election for its current term and sends heartbeats so
 	// that no other node starts an election.
 	Leader
+	// PreCandidate is checking, with PreVote, whether a majority would vote
+	// for it before it starts a real election (and raises its term).
+	PreCandidate
 )
 
 func (s State) String() string {
@@ -56,6 +59,8 @@ func (s State) String() string {
 		return "candidate"
 	case Leader:
 		return "leader"
+	case PreCandidate:
+		return "pre-candidate"
 	default:
 		return fmt.Sprintf("State(%d)", int(s))
 	}
@@ -493,10 +498,11 @@ func (r *Raft) Tick() {
 		return
 	}
 	// A follower that hears nothing from a leader, or a candidate whose
-	// election did not finish (for example a split vote), starts a new one.
+	// election did not finish (for example a split vote), starts over with a
+	// pre-vote.
 	r.electionElapsed++
 	if r.electionElapsed >= r.electionTimeout {
-		r.campaign()
+		r.preCampaign()
 	}
 }
 
@@ -504,6 +510,17 @@ func (r *Raft) Tick() {
 func (r *Raft) Step(m Message) error {
 	if m.To != r.id {
 		return fmt.Errorf("raft: message for node %d delivered to node %d", m.To, r.id)
+	}
+
+	// Pre-votes are about a term that does not exist yet: they must not
+	// change anyone's term, so they bypass the term rules below.
+	if m.Type == MsgPreVote {
+		r.handlePreVote(m)
+		return nil
+	}
+	if m.Type == MsgPreVoteResponse && m.Granted && m.Term == r.term+1 {
+		r.handlePreVoteResponse(m)
+		return nil
 	}
 
 	// Term rules, which apply to every message (paper figure 2, "Rules for
@@ -544,6 +561,9 @@ func (r *Raft) Step(m Message) error {
 		r.handleAppendEntriesResponse(m)
 	case MsgSnapshot:
 		r.handleSnapshot(m)
+	case MsgPreVoteResponse:
+		// A rejection, or a late grant after we already moved on: the term
+		// rules above have taken whatever they needed from it.
 	default:
 		return fmt.Errorf("raft: unknown message type %v", m.Type)
 	}
@@ -613,7 +633,7 @@ func (r *Raft) handleAppendEntries(m Message) {
 		// majority of votes in that term, which one-vote-per-term rules out.
 		panic(fmt.Sprintf("raft: node %d is leader of term %d and received AppendEntries from node %d in the same term",
 			r.id, r.term, m.From))
-	case Candidate:
+	case Candidate, PreCandidate:
 		// Another candidate won this term's election; accept it.
 		r.becomeFollower(r.term, m.From)
 	default:
@@ -679,7 +699,7 @@ func (r *Raft) handleSnapshot(m Message) {
 	case Leader:
 		panic(fmt.Sprintf("raft: node %d is leader of term %d and received a snapshot from node %d in the same term",
 			r.id, r.term, m.From))
-	case Candidate:
+	case Candidate, PreCandidate:
 		r.becomeFollower(r.term, m.From)
 	default:
 		r.leader = m.From
@@ -780,6 +800,54 @@ func (r *Raft) maybeCommit() bool {
 		}
 	}
 	return true
+}
+
+// preCampaign starts a pre-vote: ask every node whether it would vote for
+// us in the next term, without changing our term. Only if a majority says
+// yes does a real election follow. A node cut off by a partition therefore
+// never raises its term, and cannot disrupt the cluster when it returns.
+func (r *Raft) preCampaign() {
+	r.failReads()
+	r.state = PreCandidate
+	r.leader = None
+	r.votes = map[NodeID]bool{r.id: true}
+	r.resetElectionTimer()
+	if r.quorum() == 1 {
+		r.campaign()
+		return
+	}
+	for _, peer := range r.peers {
+		if peer != r.id {
+			r.sendWithTerm(Message{Type: MsgPreVote, To: peer,
+				LastLogIndex: r.lastIndex(), LastLogTerm: r.termAt(r.lastIndex())}, r.term+1)
+		}
+	}
+}
+
+// handlePreVote says whether we would vote for the sender in term m.Term:
+// the term must be newer than ours, its log at least as up to date, and we
+// must not have heard from a live leader within the minimum election
+// timeout (leader stickiness: a working leader is not replaced). Nothing
+// about our own state changes.
+func (r *Raft) handlePreVote(m Message) {
+	heardFromLeader := r.state == Leader || (r.leader != None && r.electionElapsed < r.electionTick)
+	if m.Term > r.term && !heardFromLeader && r.isUpToDate(m.LastLogIndex, m.LastLogTerm) {
+		r.sendWithTerm(Message{Type: MsgPreVoteResponse, To: m.From, Granted: true}, m.Term)
+		return
+	}
+	r.send(Message{Type: MsgPreVoteResponse, To: m.From, Granted: false})
+}
+
+// handlePreVoteResponse counts pre-votes; a majority starts the real
+// election.
+func (r *Raft) handlePreVoteResponse(m Message) {
+	if r.state != PreCandidate {
+		return
+	}
+	r.votes[m.From] = true
+	if len(r.votes) >= r.quorum() {
+		r.campaign()
+	}
 }
 
 // campaign starts an election: move to a new term, vote for ourselves, and
@@ -940,7 +1008,13 @@ func (r *Raft) quorum() int {
 
 // send queues a message, stamping it with this node's ID and current term.
 func (r *Raft) send(m Message) {
+	r.sendWithTerm(m, r.term)
+}
+
+// sendWithTerm queues a message with an explicit term (pre-votes carry the
+// next term).
+func (r *Raft) sendWithTerm(m Message, term uint64) {
 	m.From = r.id
-	m.Term = r.term
+	m.Term = term
 	r.msgs = append(r.msgs, m)
 }
