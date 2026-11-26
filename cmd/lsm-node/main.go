@@ -18,6 +18,15 @@
 //
 // It joins as a learner and becomes a voter once it has caught up.
 // CLUSTER REMOVE <id> removes a node; CLUSTER MEMBERS lists the members.
+//
+// Security (both optional, both recommended off a trusted network):
+//
+//	--tls-ca ca.pem --tls-cert node-1.pem --tls-key node-1-key.pem
+//	    mutual TLS between nodes and TLS on the client port; generate the
+//	    files with lsm-certs. Every node needs certificates of the same CA.
+//	LSM_PASSWORD=... (or --requirepass)
+//	    clients must AUTH first; nodes use it for requests to each other.
+//	    The environment variable keeps it out of the process list.
 package main
 
 import (
@@ -30,6 +39,7 @@ import (
 
 	"lsm/internal/cluster"
 	"lsm/internal/raft"
+	"lsm/internal/tlsutil"
 )
 
 func main() {
@@ -43,7 +53,23 @@ func main() {
 	snapshotEvery := flag.Uint64("snapshot-every", 10000, "applied entries between snapshots (log compaction)")
 	join := flag.Bool("join", false, "start outside the group and wait for a member to run CLUSTER ADD for this node")
 	splitKeys := flag.Int("split-keys", 100000, "split a shard in two when it holds this many keys (0: never)")
+	tlsCA := flag.String("tls-ca", "", "cluster CA certificate (PEM); enables TLS with --tls-cert and --tls-key")
+	tlsCert := flag.String("tls-cert", "", "this node's certificate (PEM)")
+	tlsKey := flag.String("tls-key", "", "this node's private key (PEM)")
+	password := flag.String("requirepass", "", "password clients must give with AUTH (default: $LSM_PASSWORD)")
 	flag.Parse()
+	if *password == "" {
+		*password = os.Getenv("LSM_PASSWORD")
+	}
+	var tlsConfigs *tlsutil.Configs
+	if *tlsCA != "" || *tlsCert != "" || *tlsKey != "" {
+		var err error
+		if tlsConfigs, err = tlsutil.Load(*tlsCA, *tlsCert, *tlsKey); err != nil {
+			log.Fatalf("TLS: %v (--tls-ca, --tls-cert and --tls-key go together)", err)
+		}
+	} else if *password != "" {
+		log.Printf("warning: a password without TLS travels in plain text")
+	}
 
 	raftAddrs, err := cluster.ParseAddrs(*raftList)
 	if err != nil {
@@ -66,12 +92,13 @@ func main() {
 		ID: raft.NodeID(*id), RaftAddrs: raftAddrs, ClientAddrs: clientAddrs,
 		RaftListen: *raftListen, ClientListen: *clientListen,
 		DataDir: *dataDir, TickInterval: *tick, SnapshotEvery: *snapshotEvery, Join: *join, SplitKeys: *splitKeys,
+		TLS: tlsConfigs, Password: *password,
 	})
 	if err != nil {
 		log.Fatalf("start node %d: %v", *id, err)
 	}
-	log.Printf("node %d: clients on %s, raft on %s, data in %s (%d-node cluster)",
-		*id, node.ClientAddr(), raftAddrs[raft.NodeID(*id)], *dataDir, len(raftAddrs))
+	log.Printf("node %d: clients on %s, raft on %s, data in %s (%d-node cluster, tls %v, password %v)",
+		*id, node.ClientAddr(), raftAddrs[raft.NodeID(*id)], *dataDir, len(raftAddrs), tlsConfigs != nil, *password != "")
 
 	signals := make(chan os.Signal, 1)
 	signal.Notify(signals, os.Interrupt, syscall.SIGTERM)

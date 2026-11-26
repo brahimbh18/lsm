@@ -14,6 +14,7 @@ package cluster
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"fmt"
 	"log"
@@ -25,11 +26,13 @@ import (
 	"sync"
 	"time"
 
+	"lsm/internal/client"
 	"lsm/internal/kv"
 	"lsm/internal/raft"
 	"lsm/internal/raftnode"
 	"lsm/internal/server"
 	"lsm/internal/shard"
+	"lsm/internal/tlsutil"
 	"lsm/internal/transport"
 )
 
@@ -64,7 +67,14 @@ type Config struct {
 	Replicas int
 	// SplitKeys is the key count at which a shard splits in two (0: never).
 	SplitKeys int
-	Logf      func(format string, args ...any)
+	// TLS, if set, encrypts all traffic: mutual TLS between nodes (Raft
+	// and internal admin requests) and TLS on the client port. Every node
+	// of a cluster must use certificates of the same CA.
+	TLS *tlsutil.Configs
+	// Password, if set, is required from clients (AUTH) and used by nodes
+	// for requests to each other's client ports.
+	Password string
+	Logf     func(format string, args ...any)
 }
 
 // metaGroup is the Raft group holding the shard map and the node list.
@@ -89,6 +99,7 @@ type Node struct {
 	groupsMu sync.RWMutex
 	groups   map[uint64]*group // data groups hosted here
 	seeding  map[uint64]bool   // split children being seeded (not startable)
+	peers    *client.Client    // base client for requests to other nodes' client ports
 
 	mapMu      sync.Mutex
 	cachedMap  shard.Map
@@ -126,7 +137,11 @@ func Start(config Config) (n *Node, err error) {
 		}
 	}
 	n = &Node{config: config, served: make(chan error, 1), groups: make(map[uint64]*group),
-		seeding: make(map[uint64]bool), stop: make(chan struct{})}
+		seeding: make(map[uint64]bool), stop: make(chan struct{}), peers: client.New()}
+	if config.TLS != nil {
+		n.peers.TLS = config.TLS.Dial
+	}
+	n.peers.Password = config.Password
 	defer func() {
 		if err != nil {
 			n.close()
@@ -140,9 +155,11 @@ func Start(config Config) (n *Node, err error) {
 			peers[id] = addr
 		}
 	}
-	n.transport, err = transport.Start(transport.Config{
-		ListenAddr: config.RaftListen, Peers: peers, Logf: config.Logf, Handler: n.deliver,
-	})
+	transportConfig := transport.Config{ListenAddr: config.RaftListen, Peers: peers, Logf: config.Logf, Handler: n.deliver}
+	if config.TLS != nil {
+		transportConfig.ServerTLS, transportConfig.ClientTLS = config.TLS.Peer, config.TLS.Dial
+	}
+	n.transport, err = transport.Start(transportConfig)
 	if err != nil {
 		return nil, err
 	}
@@ -180,7 +197,12 @@ func Start(config Config) (n *Node, err error) {
 	if err != nil {
 		return nil, err
 	}
-	n.server = server.New(router{n: n}, server.DefaultConfig)
+	if config.TLS != nil {
+		n.listener = tls.NewListener(n.listener, config.TLS.Public)
+	}
+	serverConfig := server.DefaultConfig
+	serverConfig.Password = config.Password
+	n.server = server.New(router{n: n}, serverConfig)
 	go func() { n.served <- n.server.Serve(n.listener) }()
 	n.background.Add(2)
 	go n.manageReplicas()
@@ -292,6 +314,7 @@ func (n *Node) close() error {
 	}
 	close(n.stop)
 	n.background.Wait()
+	n.peers.Close()
 	for _, g := range n.hostedGroups() {
 		errs = append(errs, g.close())
 	}
@@ -372,4 +395,11 @@ func (b *addressBook) raftAddrs() map[raft.NodeID]string {
 	b.mu.RLock()
 	defer b.mu.RUnlock()
 	return maps.Clone(b.raft)
+}
+
+// newClient returns a client for requests to other nodes' client ports,
+// with this node's TLS configuration and password. All share one pool of
+// open connections, closed when the node stops.
+func (n *Node) newClient(seeds ...string) *client.Client {
+	return n.peers.WithSeeds(seeds...)
 }

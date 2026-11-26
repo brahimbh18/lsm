@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"lsm/internal/raft"
+	"lsm/internal/tlsutil"
 )
 
 func freeAddr(t *testing.T) string {
@@ -34,6 +35,8 @@ type testCluster struct {
 	nodes         map[raft.NodeID]*Node
 	snapshotEvery uint64
 	splitKeys     int
+	tls           map[raft.NodeID]*tlsutil.Configs
+	password      string
 }
 
 func newTestCluster(t *testing.T, size int) *testCluster {
@@ -61,7 +64,8 @@ func (c *testCluster) start(id raft.NodeID) {
 	node, err := Start(Config{ID: id, RaftAddrs: c.raftAddrs, ClientAddrs: c.clientAddrs,
 		RaftListen: c.raftAddrs[id], ClientListen: c.clientAddrs[id],
 		DataDir: filepath.Join(c.dir, fmt.Sprint(id)), TickInterval: 5 * time.Millisecond,
-		SnapshotEvery: c.snapshotEvery, SplitKeys: c.splitKeys, Logf: func(string, ...any) {}})
+		SnapshotEvery: c.snapshotEvery, SplitKeys: c.splitKeys, TLS: c.tls[id], Password: c.password,
+		Logf: func(string, ...any) {}})
 	if err != nil {
 		c.t.Fatal(err)
 	}

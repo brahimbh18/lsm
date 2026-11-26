@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"flag"
 	"log"
@@ -21,7 +22,13 @@ func main() {
 	dataDir := flag.String("data-dir", "./data", "database data directory")
 	walSync := flag.String("wal-sync", "always", "WAL sync policy: always, everysec, or never")
 	walSyncInterval := flag.Duration("wal-sync-interval", time.Second, "WAL sync interval for everysec")
+	tlsCert := flag.String("tls-cert", "", "serve TLS with this certificate (PEM), with --tls-key")
+	tlsKey := flag.String("tls-key", "", "private key (PEM) of --tls-cert")
+	password := flag.String("requirepass", "", "password clients must give with AUTH (default: $LSM_PASSWORD)")
 	flag.Parse()
+	if *password == "" {
+		*password = os.Getenv("LSM_PASSWORD")
+	}
 	syncPolicy, err := engine.ParseSyncPolicy(*walSync)
 	if err != nil {
 		log.Fatal(err)
@@ -53,7 +60,18 @@ func main() {
 	if err != nil {
 		log.Fatalf("failed to listen on %s: %v", *addr, err)
 	}
-	srv := server.New(db, server.DefaultConfig)
+	if *tlsCert != "" || *tlsKey != "" {
+		cert, err := tls.LoadX509KeyPair(*tlsCert, *tlsKey)
+		if err != nil {
+			log.Fatalf("TLS: %v", err)
+		}
+		listener = tls.NewListener(listener, &tls.Config{MinVersion: tls.VersionTLS13, Certificates: []tls.Certificate{cert}})
+	} else if *password != "" {
+		log.Printf("warning: a password without TLS travels in plain text")
+	}
+	config := server.DefaultConfig
+	config.Password = *password
+	srv := server.New(db, config)
 
 	shutdown := make(chan os.Signal, 1)
 	signal.Notify(shutdown, os.Interrupt, syscall.SIGTERM)

@@ -5,6 +5,7 @@ package client
 
 import (
 	"bufio"
+	"crypto/tls"
 	"errors"
 	"fmt"
 	"io"
@@ -36,14 +37,40 @@ func (e Error) Error() string { return string(e) }
 type Client struct {
 	seeds   []string
 	Timeout time.Duration
+	// TLS, if set, encrypts every connection with this configuration.
+	TLS *tls.Config
+	// Password, if set, is sent with AUTH on every new connection.
+	Password string
 
 	mu     sync.Mutex
 	leader string // last address that answered without redirecting
+	pool   *pool  // open connections, shared with clients made by WithSeeds
 }
+
+// pool holds open connections per address for reuse.
+type pool struct {
+	mu   sync.Mutex
+	idle map[string][]*conn
+}
+
+// conn is an open, authenticated connection to one node.
+type conn struct {
+	net.Conn
+	reader *bufio.Reader
+}
+
+// maxIdlePerAddr bounds the connections kept open to one node.
+const maxIdlePerAddr = 16
 
 // New returns a client that starts from the given node addresses.
 func New(seeds ...string) *Client {
-	return &Client{seeds: seeds, Timeout: 10 * time.Second}
+	return &Client{seeds: seeds, Timeout: 10 * time.Second, pool: &pool{}}
+}
+
+// WithSeeds returns a client with the same settings that starts from other
+// addresses and shares this client's open connections.
+func (c *Client) WithSeeds(seeds ...string) *Client {
+	return &Client{seeds: seeds, Timeout: c.Timeout, TLS: c.TLS, Password: c.Password, pool: c.pool}
 }
 
 // Do sends one command, following redirects and retrying transient failures.
@@ -52,7 +79,7 @@ func (c *Client) Do(args ...string) (Reply, error) {
 	attempt, retries := 0, 0
 	addr := c.start(attempt)
 	for time.Now().Before(deadline) {
-		reply, err := roundTrip(addr, args)
+		reply, err := c.roundTrip(addr, args)
 		switch {
 		case err != nil:
 			// Unreachable (for example a redirect to a leader that just
@@ -130,9 +157,17 @@ func (c *Client) Del(key string) (int64, error) {
 	return reply.Int, err
 }
 
-// Status returns one node's STATUS fields (no redirects: it asks that node).
+// Status returns one node's STATUS fields (no redirects: it asks that node),
+// connecting without TLS or a password.
 func Status(addr string) (map[string]string, error) {
-	reply, err := roundTrip(addr, []string{"STATUS"})
+	c := New(addr)
+	defer c.Close()
+	return c.Status(addr)
+}
+
+// Status returns one node's STATUS fields (no redirects: it asks that node).
+func (c *Client) Status(addr string) (map[string]string, error) {
+	reply, err := c.roundTrip(addr, []string{"STATUS"})
 	if err != nil {
 		return nil, err
 	}
@@ -148,22 +183,137 @@ func Status(addr string) (map[string]string, error) {
 	return fields, nil
 }
 
-func roundTrip(addr string, args []string) (Reply, error) {
-	conn, err := net.DialTimeout("tcp", addr, time.Second)
-	if err != nil {
+// roundTrip sends one command to addr and reads its reply, on a reused
+// connection if one is open (TLS handshakes and AUTH are paid once per
+// connection, not per command). A reused connection that fails before any
+// reply arrives (the server closed it while idle, or restarted) is replaced
+// by a new one and the command sent again, the same resend Do makes after
+// any connection error.
+func (c *Client) roundTrip(addr string, args []string) (Reply, error) {
+	request := encode(args)
+	if cn := c.takeIdle(addr); cn != nil {
+		reply, err := cn.do(request)
+		if err == nil {
+			c.putIdle(addr, cn)
+			return reply, nil
+		}
+		cn.Close()
+		if !errors.Is(err, errStale) {
+			return Reply{}, err
+		}
+	}
+	cn, reply, err := c.dial(addr)
+	if err != nil || reply.Kind == '-' {
+		return reply, err // unreachable, or AUTH refused (not transient)
+	}
+	if reply, err = cn.do(request); err != nil {
+		cn.Close()
 		return Reply{}, err
 	}
-	defer conn.Close()
-	_ = conn.SetDeadline(time.Now().Add(10 * time.Second))
+	c.putIdle(addr, cn)
+	return reply, nil
+}
+
+// errStale marks a reused connection that failed before any reply arrived.
+var errStale = errors.New("client: stale connection")
+
+func (cn *conn) do(request []byte) (Reply, error) {
+	_ = cn.SetDeadline(time.Now().Add(10 * time.Second))
+	if _, err := cn.Write(request); err != nil {
+		return Reply{}, fmt.Errorf("%w: %v", errStale, err)
+	}
+	if _, err := cn.reader.Peek(1); err != nil {
+		return Reply{}, fmt.Errorf("%w: %v", errStale, err)
+	}
+	return readReply(cn.reader)
+}
+
+// dial opens a connection and authenticates if a password is set. If the
+// server refuses the password it returns the error reply (and no conn).
+func (c *Client) dial(addr string) (*conn, Reply, error) {
+	dialer := &net.Dialer{Timeout: time.Second}
+	var raw net.Conn
+	var err error
+	if c.TLS != nil {
+		raw, err = tls.DialWithDialer(dialer, "tcp", addr, c.tlsFor(addr))
+	} else {
+		raw, err = dialer.Dial("tcp", addr)
+	}
+	if err != nil {
+		return nil, Reply{}, err
+	}
+	cn := &conn{Conn: raw, reader: bufio.NewReader(raw)}
+	if c.Password != "" {
+		reply, err := cn.do(encode([]string{"AUTH", c.Password}))
+		if err != nil || reply.Kind == '-' {
+			cn.Close()
+			return nil, reply, err
+		}
+	}
+	return cn, Reply{}, nil
+}
+
+func (c *Client) takeIdle(addr string) *conn {
+	p := c.pool
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	list := p.idle[addr]
+	if len(list) == 0 {
+		return nil
+	}
+	cn := list[len(list)-1]
+	p.idle[addr] = list[:len(list)-1]
+	return cn
+}
+
+func (c *Client) putIdle(addr string, cn *conn) {
+	p := c.pool
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.idle == nil {
+		p.idle = map[string][]*conn{}
+	}
+	if len(p.idle[addr]) >= maxIdlePerAddr {
+		cn.Close()
+		return
+	}
+	p.idle[addr] = append(p.idle[addr], cn)
+}
+
+// Close closes the open connections (shared with clients made by
+// WithSeeds). The client stays usable.
+func (c *Client) Close() {
+	p := c.pool
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for _, list := range p.idle {
+		for _, cn := range list {
+			cn.Close()
+		}
+	}
+	p.idle = nil
+}
+
+func encode(args []string) []byte {
 	var request strings.Builder
 	fmt.Fprintf(&request, "*%d\r\n", len(args))
 	for _, arg := range args {
 		fmt.Fprintf(&request, "$%d\r\n%s\r\n", len(arg), arg)
 	}
-	if _, err := io.WriteString(conn, request.String()); err != nil {
-		return Reply{}, err
+	return []byte(request.String())
+}
+
+// tlsFor returns the TLS configuration for addr, naming the host so that
+// configurations that verify host names check the right one.
+func (c *Client) tlsFor(addr string) *tls.Config {
+	if c.TLS.ServerName != "" || c.TLS.InsecureSkipVerify {
+		return c.TLS
 	}
-	return readReply(bufio.NewReader(conn))
+	config := c.TLS.Clone()
+	if host, _, err := net.SplitHostPort(addr); err == nil {
+		config.ServerName = host
+	}
+	return config
 }
 
 func readReply(reader *bufio.Reader) (Reply, error) {

@@ -9,6 +9,7 @@
 package main
 
 import (
+	"crypto/tls"
 	"flag"
 	"fmt"
 	"log"
@@ -22,6 +23,7 @@ import (
 	"time"
 
 	"lsm/internal/client"
+	"lsm/internal/tlsutil"
 )
 
 func main() {
@@ -34,6 +36,7 @@ func main() {
 	seed := flag.Int64("seed", time.Now().UnixNano(), "random seed")
 	snapshotEvery := flag.Int("snapshot-every", 500, "passed to lsm-node: small values exercise snapshots constantly")
 	splitKeys := flag.Int("split-keys", 2000, "passed to lsm-node: small values exercise shard splits constantly")
+	secure := flag.Bool("secure", false, "run the cluster with mutual TLS and a password")
 	flag.Parse()
 
 	if *dir == "" {
@@ -56,6 +59,9 @@ func main() {
 		c.clientAddrs = append(c.clientAddrs, addr)
 	}
 	c.raftList, c.clientList = strings.Join(raftList, ","), strings.Join(clientList, ",")
+	if *secure {
+		c.setUpSecurity()
+	}
 	for i := 1; i <= *size; i++ {
 		c.start(i)
 	}
@@ -71,7 +77,7 @@ func main() {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			cl := client.New(c.clientAddrs...)
+			cl := c.newClient()
 			cl.Timeout = 3 * time.Second
 			for n := 0; ; n++ {
 				select {
@@ -115,7 +121,7 @@ func main() {
 	for _, node := range c.down() {
 		c.start(node)
 	}
-	checker := client.New(c.clientAddrs...)
+	checker := c.newClient()
 	checker.Timeout = 30 * time.Second
 	lost, wrong, checked := 0, 0, 0
 	acked.Range(func(key, value any) bool {
@@ -151,6 +157,8 @@ type chaosCluster struct {
 	clientAddrs          []string
 	snapshotEvery        int
 	splitKeys            int
+	certDir, password    string // set with --secure
+	clientTLS            *tls.Config
 	mu                   sync.Mutex
 	procs                map[int]*exec.Cmd
 }
@@ -163,6 +171,12 @@ func (c *chaosCluster) start(i int) {
 	cmd := exec.Command(c.binary, "--id", fmt.Sprint(i), "--raft", c.raftList, "--clients", c.clientList,
 		"--data-dir", filepath.Join(c.dir, fmt.Sprintf("node%d", i)), "--tick", "20ms",
 		"--snapshot-every", fmt.Sprint(c.snapshotEvery), "--split-keys", fmt.Sprint(c.splitKeys))
+	if c.certDir != "" {
+		cmd.Args = append(cmd.Args, "--tls-ca", filepath.Join(c.certDir, "ca.pem"),
+			"--tls-cert", filepath.Join(c.certDir, fmt.Sprintf("node-%d.pem", i)),
+			"--tls-key", filepath.Join(c.certDir, fmt.Sprintf("node-%d-key.pem", i)))
+		cmd.Env = append(os.Environ(), "LSM_PASSWORD="+c.password)
+	}
 	cmd.Stdout, cmd.Stderr = logFile, logFile
 	if err := cmd.Start(); err != nil {
 		log.Fatalf("start node %d: %v", i, err)
@@ -170,6 +184,32 @@ func (c *chaosCluster) start(i int) {
 	c.mu.Lock()
 	c.procs[i] = cmd
 	c.mu.Unlock()
+}
+
+// setUpSecurity issues certificates for every node from a new CA and picks
+// a password.
+func (c *chaosCluster) setUpSecurity() {
+	ca, err := tlsutil.NewCA("chaos CA", 24*time.Hour)
+	if err != nil {
+		log.Fatal(err)
+	}
+	c.certDir, c.password = filepath.Join(c.dir, "certs"), fmt.Sprintf("chaos-%d", time.Now().UnixNano())
+	var caFile string
+	for i := 1; i <= c.size; i++ {
+		if caFile, _, _, err = tlsutil.WriteNode(c.certDir, ca, fmt.Sprintf("node-%d", i), []string{"127.0.0.1"}, 24*time.Hour); err != nil {
+			log.Fatal(err)
+		}
+	}
+	if c.clientTLS, err = tlsutil.ClientConfig(caFile); err != nil {
+		log.Fatal(err)
+	}
+	log.Printf("chaos: mutual TLS and a password enabled")
+}
+
+func (c *chaosCluster) newClient() *client.Client {
+	cl := client.New(c.clientAddrs...)
+	cl.TLS, cl.Password = c.clientTLS, c.password
+	return cl
 }
 
 func (c *chaosCluster) kill(i int) {

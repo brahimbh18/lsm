@@ -240,3 +240,75 @@ func TestStatusCommand(t *testing.T) {
 		t.Fatalf("STATUS on a store without status = %q, want an error", out)
 	}
 }
+
+func TestRequirePassGatesEveryConnection(t *testing.T) {
+	db, err := engine.Open(engine.Options{DataDir: t.TempDir(), SyncMode: engine.SyncModeSync})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	go func() { _ = New(db, Config{IdleTimeout: time.Second, Password: "s3cret"}).Serve(listener) }()
+
+	// talk sends commands on a fresh connection and returns the replies.
+	talk := func(commands ...[]byte) string {
+		conn, err := net.Dial("tcp", listener.Addr().String())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer conn.Close()
+		reader := bufio.NewReader(conn)
+		var replies bytes.Buffer
+		for _, c := range commands {
+			if _, err := conn.Write(c); err != nil {
+				t.Fatal(err)
+			}
+			line, err := reader.ReadString('\n')
+			if err != nil {
+				t.Fatal(err)
+			}
+			replies.WriteString(line)
+			if line[0] == '$' && line != "$-1\r\n" {
+				value, _ := reader.ReadString('\n')
+				replies.WriteString(value)
+			}
+		}
+		return replies.String()
+	}
+	if got, want := talk(command("PING"), command("SET", "k", "v"), command("GET", "k")),
+		"+PONG\r\n-NOAUTH Authentication required.\r\n-NOAUTH Authentication required.\r\n"; got != want {
+		t.Fatalf("before AUTH: %q, want %q", got, want)
+	}
+	if got, want := talk(command("AUTH", "wrong"), command("SET", "k", "v")),
+		"-WRONGPASS invalid username-password pair or user is disabled.\r\n-NOAUTH Authentication required.\r\n"; got != want {
+		t.Fatalf("wrong password: %q, want %q", got, want)
+	}
+	if got, want := talk(command("AUTH", "s3cret"), command("SET", "k", "v"), command("GET", "k")),
+		"+OK\r\n+OK\r\n$1\r\nv\r\n"; got != want {
+		t.Fatalf("after AUTH: %q, want %q", got, want)
+	}
+	if got, want := talk(command("AUTH", "default", "s3cret"), command("GET", "k")), "+OK\r\n$1\r\nv\r\n"; got != want {
+		t.Fatalf("AUTH default <password>: %q, want %q", got, want)
+	}
+	// Authentication belongs to the connection, not the client address.
+	if got, want := talk(command("GET", "k")), "-NOAUTH Authentication required.\r\n"; got != want {
+		t.Fatalf("new connection: %q, want %q", got, want)
+	}
+	// A wrong AUTH after a right one logs the connection out.
+	if got, want := talk(command("AUTH", "s3cret"), command("AUTH", "nope"), command("GET", "k")),
+		"+OK\r\n-WRONGPASS invalid username-password pair or user is disabled.\r\n-NOAUTH Authentication required.\r\n"; got != want {
+		t.Fatalf("re-AUTH with a wrong password: %q, want %q", got, want)
+	}
+}
+
+func TestAuthWithoutPasswordConfigured(t *testing.T) {
+	server := New(&failingReadStore{}, Config{})
+	got, _, _ := server.auth(protocol.Command{Name: []byte("AUTH"), Args: [][]byte{[]byte("x")}}, nil, true)
+	if want := "-ERR AUTH <password> called without any password configured\r\n"; string(got) != want {
+		t.Fatalf("AUTH = %q, want %q", got, want)
+	}
+}

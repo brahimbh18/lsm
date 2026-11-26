@@ -219,7 +219,7 @@ func (n *Node) shardClient(descriptor shard.Descriptor) *client.Client {
 	if len(seeds) == 0 {
 		seeds = []string{n.ClientAddr()}
 	}
-	c := client.New(seeds...)
+	c := n.newClient(seeds...)
 	c.Timeout = 500 * time.Millisecond
 	return c
 }

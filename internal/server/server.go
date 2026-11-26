@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"crypto/subtle"
 	"errors"
 	"fmt"
 	"net"
@@ -55,6 +56,9 @@ type Config struct {
 	IdleTimeout    time.Duration
 	MaxConnections int
 	ReadBufferSize int
+	// Password, if set, must be given with AUTH on each connection before
+	// any other command except PING (like Redis's requirepass).
+	Password string
 }
 
 var DefaultConfig = Config{
@@ -177,6 +181,7 @@ func (s *Server) serveConn(conn net.Conn) {
 	buf := make([]byte, 0, s.cfg.ReadBufferSize)
 	readBuf := make([]byte, s.cfg.ReadBufferSize)
 	out := make([]byte, 0, s.cfg.ReadBufferSize)
+	authenticated := s.cfg.Password == ""
 	for {
 		if s.stopping.Load() {
 			return // shutting down: the previous command was answered
@@ -195,8 +200,13 @@ func (s *Server) serveConn(conn net.Conn) {
 					_, _ = conn.Write(out)
 					return
 				}
-				var closeAfter bool
-				out, closeAfter = s.dispatch(result.Command, out)
+				var closeAfter, answered bool
+				if !authenticated || isAuth(result.Command) {
+					out, authenticated, answered = s.auth(result.Command, out, authenticated)
+				}
+				if !answered {
+					out, closeAfter = s.dispatch(result.Command, out)
+				}
 				buf = buf[result.Consumed:]
 				if closeAfter {
 					_, _ = conn.Write(out)
@@ -217,6 +227,39 @@ func (s *Server) serveConn(conn net.Conn) {
 			return
 		}
 	}
+}
+
+func isAuth(cmd protocol.Command) bool {
+	return strings.EqualFold(string(cmd.Name), "AUTH")
+}
+
+// auth handles AUTH, and refuses commands sent before a successful AUTH
+// (except PING, which reveals nothing). It reports the new
+// authentication state and whether it answered the command.
+func (s *Server) auth(cmd protocol.Command, out []byte, authenticated bool) ([]byte, bool, bool) {
+	if !isAuth(cmd) {
+		if strings.EqualFold(string(cmd.Name), "PING") {
+			return out, authenticated, false
+		}
+		return protocol.Error(out, []byte("NOAUTH Authentication required.")), authenticated, true
+	}
+	if s.cfg.Password == "" {
+		return protocol.Error(out, []byte("ERR AUTH <password> called without any password configured")), authenticated, true
+	}
+	// AUTH <password>, or AUTH default <password> (Redis 6 form).
+	var given []byte
+	switch {
+	case len(cmd.Args) == 1:
+		given = cmd.Args[0]
+	case len(cmd.Args) == 2 && string(cmd.Args[0]) == "default":
+		given = cmd.Args[1]
+	default:
+		return wrongArgs(out, "AUTH"), authenticated, true
+	}
+	if subtle.ConstantTimeCompare(given, []byte(s.cfg.Password)) != 1 {
+		return protocol.Error(out, []byte("WRONGPASS invalid username-password pair or user is disabled.")), false, true
+	}
+	return protocol.SimpleString(out, []byte("OK")), true, true
 }
 
 // dispatch runs one command. The server supports only the key-value basics,

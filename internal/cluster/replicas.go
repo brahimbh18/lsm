@@ -9,7 +9,6 @@ import (
 	"strings"
 	"time"
 
-	"lsm/internal/client"
 	"lsm/internal/raft"
 	"lsm/internal/shard"
 )
@@ -168,7 +167,7 @@ func (n *Node) removedFromCluster(meta raft.Status) bool {
 		if !ok {
 			continue
 		}
-		c := client.New(addr)
+		c := n.newClient(addr)
 		c.Timeout = 300 * time.Millisecond
 		reply, err := c.Do("CLUSTER", "MEMBERS")
 		if err != nil {
