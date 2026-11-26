@@ -430,3 +430,26 @@ func TestShardOnThreeOfFiveNodesIsReachableFromAll(t *testing.T) {
 		t.Fatalf("GET after restart = %q", reply)
 	}
 }
+
+func TestFailedStartReturnsAnErrorAndReleasesItsPorts(t *testing.T) {
+	taken, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer taken.Close()
+	raftAddr := freeAddr(t)
+	config := Config{ID: 1, RaftAddrs: map[raft.NodeID]string{1: raftAddr},
+		ClientAddrs: map[raft.NodeID]string{1: taken.Addr().String()},
+		RaftListen:  raftAddr, ClientListen: taken.Addr().String(),
+		DataDir: t.TempDir(), TickInterval: 5 * time.Millisecond, Logf: func(string, ...any) {}}
+	if node, err := Start(config); err == nil {
+		node.Stop()
+		t.Fatal("Start succeeded although its client port is taken")
+	}
+	// The Raft port it opened before failing is free again.
+	listener, err := net.Listen("tcp", raftAddr)
+	if err != nil {
+		t.Fatalf("the failed start kept its Raft port: %v", err)
+	}
+	listener.Close()
+}

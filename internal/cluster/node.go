@@ -142,9 +142,12 @@ func Start(config Config) (n *Node, err error) {
 		n.peers.TLS = config.TLS.Dial
 	}
 	n.peers.Password = config.Password
+	// Failed starts release what they opened. The node is captured here:
+	// "return nil, err" sets the named result n to nil before this runs.
+	created := n
 	defer func() {
 		if err != nil {
-			n.close()
+			created.close()
 		}
 	}()
 	n.addrs = newAddressBook(config.RaftAddrs, config.ClientAddrs)
