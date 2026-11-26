@@ -17,7 +17,8 @@ This document records behavior found in the implementation. Paths are relative t
   - `options.go`, `wal_syncer.go`, `errors.go`: options, WAL sync policies, errors.
 - `internal/memtable/memtable.go`: skip list of in-memory entries sorted by key; one latest entry per key in each table.
 - `internal/wal/{wal,codec,record}.go`: append, sync, replay, and record encoding.
-- `internal/storage/sstable/{builder,sstable}.go`: SSTable builder, blocks, index/footer encoding, validation, decoding, and maximum-sequence scan.
+- `internal/storage/sstable/{builder,reader,sstable}.go`: SSTable writer, blocks, filter/index/footer encoding, validation, point lookups, and iterators.
+- `internal/storage/filter/fuse.go`: binary fuse filter (8-bit fingerprints, three hashes) built per SSTable over its keys.
 - `internal/storage/{storage,manifest}.go`: SSTable files and JSON manifest persistence.
 - `internal/fsutil/fsutil.go`: directory fsync helper shared by storage and engine.
 - `internal/storage/compaction/{compaction,merge}.go`: thresholds, input selection, and sequence-based merge.
@@ -30,7 +31,7 @@ Byte-level diagrams and annotated hex dumps of the WAL, SSTable, and MANIFEST fo
 
 WAL records have a 16-byte big-endian header: key length (uint32), value length (uint32), and sequence (uint64), followed by key, value, and a 4-byte CRC-32. The high key-length bit marks a tombstone; tombstones have zero value length. The next bit marks a record that is followed by more records of the same atomic batch, which limits WAL keys to 2³⁰−1 bytes. WAL replay applies a batch only after reading its last record, truncates an incomplete trailing record or unfinished batch, rejects a complete record with a bad checksum, and rejects tombstones with a value. See `wal.encode`, `WAL.AppendEntry`, and `WAL.Replay`.
 
-SSTable records use the same 16-byte header and tombstone flag, followed by key and value. Records are grouped into blocks up to `sstable.MaxBlockSize` (4 KiB, except a single oversized record); each block is followed by a CRC-32C. The index holds one entry per block (offset, size, first key). A 32-byte footer stores the index offset, size, and CRC-32C, the format version, and the magic number `LSMTABLE`. `sstable.NewReader` verifies the footer and index; `Reader.Get` binary-searches first keys and reads and verifies one block. `DecodeSSTable` verifies and decodes every block.
+SSTable records use the same 16-byte header and tombstone flag, followed by key and value. Records are grouped into blocks up to `sstable.MaxBlockSize` (4 KiB, except a single oversized record); each block is followed by a CRC-32C. After the blocks comes a binary fuse filter over the table's keys, then the index, which holds one entry per block (offset, size, first key). A 44-byte footer stores the index offset and size, the filter size, CRC-32Cs of the index and the filter, the format version (2), and the magic number `LSMTABLE`. `sstable.NewReader` verifies the footer, filter, and index; `Reader.Get` first asks the filter, returning not-found without reading any block when it rules the key out (about 99.6% of absent keys), then binary-searches first keys and reads and verifies one block. `DecodeSSTable` verifies and decodes every block.
 
 The `tables/MANIFEST` file is JSON containing a `Tables` list and `min_live_wal_id`. Each `TableMeta` stores ID, level, size, smallest key, and largest key. The WAL boundary is the smallest ID that recovery must replay; lower IDs have been installed in SSTables. `WriteManifest` writes `MANIFEST.tmp`, syncs that file, closes it, and renames it to `MANIFEST`, then syncs `tables/` (`fsutil.SyncDir`). That one directory sync makes both the rename and every SSTable created earlier in `tables/` durable, so a successful `WriteManifest` is the commit point after which WALs and compaction inputs may be deleted. SSTable file names are six-digit numeric IDs with `.sst`; WAL names are `wal-` plus a six-digit ID and `.log`. These ID namespaces are independent.
 
@@ -96,7 +97,7 @@ Correctness constraints to preserve when changing these paths:
 
 ## Known limitations and open questions
 
-- **Confirmed:** point lookups read one block per candidate table through the table cache; no Bloom filter is used, so a table whose key range covers a missing key is still searched.
+- **Confirmed:** point lookups read at most one block per candidate table through the table cache. Each table's filter rules out about 99.6% of absent keys without a block read; the rest (filter false positives) cost one block read.
 - **Assumption:** durability of creates, renames, and their ordering relies on `fsync` of the containing directory, as on Linux ext4/xfs. Platforms where directory fsync is a no-op are not covered.
 - **Confirmed:** the RESP server does not track connection goroutines or wait for them when `Serve` returns. The command's listener shutdown therefore does not itself guarantee in-flight requests are drained before deferred DB close.
 - **Not implemented:** replication, consensus, multi-process coordination, snapshots, and distributed durability.

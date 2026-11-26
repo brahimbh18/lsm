@@ -183,21 +183,25 @@ torn tail → Truncate the file to the end of the last complete batch, fsync,
 
 ---
 
-## 3. SSTable (`tables/NNNNNN.sst`), format version 1
+## 3. SSTable (`tables/NNNNNN.sst`), format version 2
 
 An SSTable is immutable once written. Records are sorted by key, with exactly
-one record per key. The file has three parts and is read **from the end**:
+one record per key. The file has four parts and is read **from the end**:
 
 ```text
-offset 0                                                                  end of file
-┌─────────┬─────┬─────────┬─────┬─────┬─────────┬─────┬──────────────┬──────────────┐
-│ block 0 │ crc │ block 1 │ crc │ ... │ block N │ crc │    index     │ footer (32B) │
-└─────────┴─────┴─────────┴─────┴─────┴─────────┴─────┴──────────────┴──────────────┘
-                                                      ▲                     │
-                                                      └─ footer.indexOffset ┘
+offset 0                                                                         end of file
+┌─────────┬─────┬─────┬─────────┬─────┬──────────┬──────────────┬──────────────┐
+│ block 0 │ crc │ ... │ block N │ crc │  filter  │    index     │ footer (44B) │
+└─────────┴─────┴─────┴─────────┴─────┴──────────┴──────────────┴──────────────┘
+                                      ▲          ▲                     │
+                                      │          └─ footer.indexOffset ┘
+                                      └─ indexOffset − footer.filterSize
 ```
 
-All three CRCs in this file (one per block, plus one for the index) are
+Version 2 added the filter. Version 1 tables are rejected with
+`ErrUnsupportedVersion`.
+
+All CRCs in this file (one per block, one for the filter, one for the index) are
 **CRC-32C** (Castagnoli), not the IEEE CRC-32 used by the WAL.
 
 ### Blocks
@@ -249,30 +253,71 @@ contiguous, that block is the only one that can contain `key`:
 contiguous (each block, plus its CRC, ends where the next begins), end exactly
 at the index, and have strictly increasing first keys.
 
+### Filter
+
+A **binary fuse filter** over all keys in the table (`internal/storage/filter`).
+It answers "might this key be here?": **no** means definitely absent, **yes**
+means probably present. It never says no for a key that is present, and says
+yes for about 1 in 256 absent keys (0.39%), using about 9 bits per key. It is
+a newer, smaller relative of the Bloom filter, and like an SSTable it is built
+once and never changed.
+
+```text
+┌──────────────┬────────────────────┬────────────────────┬───────────────────────────┐
+│ seed  uint64 │ segmentLength u32  │ segmentCount u32   │ fingerprints (1 B each)   │
+└──────────────┴────────────────────┴────────────────────┴───────────────────────────┘
+ fingerprint count = (segmentCount + 2) × segmentLength
+ an empty table has segmentCount = 0 and no fingerprints
+```
+
+How a key is checked:
+
+```text
+key ─► FNV-1a hash ─► mixed with seed ─► three slots, one in each of
+                                         three consecutive segments
+                                            │      │      │
+                                           f[a] ^ f[b] ^ f[c]  ==  fingerprint(hash) ?
+                                                                    yes ─► maybe present
+                                                                    no  ─► definitely absent
+```
+
+The builder fills the fingerprint array so that for every key in the table the
+XOR of its three slots equals the key's 8-bit fingerprint. For any other key
+the XOR is effectively random, so it matches only 1 time in 256.
+
 ### Footer
 
-The last 32 bytes of the file, always the same size so a reader knows where
+The last 44 bytes of the file, always the same size so a reader knows where
 to find it:
 
 ```text
- 0                8                16        20        24                  32
- ┌────────────────┬────────────────┬─────────┬─────────┬───────────────────┐
- │ indexOffset    │ indexSize      │ indexCRC│ version │ magic             │
- │ uint64         │ uint64         │ uint32  │ uint32  │ "LSMTABLE"        │
- └────────────────┴────────────────┴─────────┴─────────┴───────────────────┘
+ 0             8             16            24        28        32        36               44
+ ┌─────────────┬─────────────┬─────────────┬─────────┬─────────┬─────────┬────────────────┐
+ │ indexOffset │ indexSize   │ filterSize  │indexCRC │filterCRC│ version │ magic          │
+ │ uint64      │ uint64      │ uint64      │ uint32  │ uint32  │ uint32  │ "LSMTABLE"     │
+ └─────────────┴─────────────┴─────────────┴─────────┴─────────┴─────────┴────────────────┘
 ```
+
+The filter sits directly before the index, so its offset is
+`indexOffset − filterSize`.
 
 ### How a lookup reads the file
 
 ```text
-1. read last 32 bytes ─► magic == "LSMTABLE"?   no ─► ErrNotSSTable
-                         version == 1?          no ─► ErrUnsupportedVersion
-                         index fits before footer?  no ─► ErrMalformedRecord
-2. read the index      ─► CRC matches footer?   no ─► ErrChecksumMismatch
-3. binary-search first keys ─► pick ONE block
-4. read that block + CRC   ─► CRC matches?      no ─► ErrChecksumMismatch
-5. scan records until key == target (found) or key > target (not found)
+1. read last 44 bytes  ─► magic == "LSMTABLE"?   no ─► ErrNotSSTable
+                          version == 2?          no ─► ErrUnsupportedVersion
+                          filter + index fit before footer?  no ─► ErrMalformedRecord
+2. read filter, index  ─► CRCs match footer?     no ─► ErrChecksumMismatch
+   (steps 1–2 happen once per table; the table cache keeps the result)
+3. filter says "absent"?  ─► not found, no block read
+4. binary-search first keys ─► pick ONE block
+5. read that block + CRC    ─► CRC matches?      no ─► ErrChecksumMismatch
+6. scan records until key == target (found) or key > target (not found)
 ```
+
+Measured on four 4 MiB tables: a lookup for a missing key that falls inside a
+table's key range takes about 2.0 µs instead of 7.2 µs, because step 3 ends
+it before any block is read.
 
 On a ~16 MiB table this reads about 0.13 MiB (mostly the index) instead of the whole file, and is
 about 33× faster than decoding the entire table.
@@ -280,7 +325,7 @@ about 33× faster than decoding the entire table.
 ### Example
 
 `apple = "red"` (sequence 7) and `cat` deleted (sequence 9), built into one
-table (104 bytes):
+table (144 bytes):
 
 ```text
 offset  bytes                                            meaning
@@ -296,18 +341,27 @@ offset  bytes                                            meaning
 0x20    00 00 00 00 00 00 00 09                          sequence = 9
 0x28    63 61 74                                         key      = "cat"
 0x2b    1e ca 41 3d                                      block 0 CRC-32C of 0x00–0x2a
-                                                         ══ index (0x2f–0x47) ══
-0x2f    00 00 00 00 00 00 00 00                          block 0 offset    = 0
-0x37    00 00 00 00 00 00 00 2b                          block 0 size      = 43
-0x3f    00 00 00 05                                      first key length  = 5
-0x43    61 70 70 6c 65                                   first key         = "apple"
-                                                         ══ footer (0x48–0x67) ══
-0x48    00 00 00 00 00 00 00 2f                          index offset = 47
-0x50    00 00 00 00 00 00 00 19                          index size   = 25
-0x58    90 86 64 68                                      index CRC-32C of 0x2f–0x47
-0x5c    00 00 00 01                                      format version = 1
-0x60    4c 53 4d 54 41 42 4c 45                          magic = "LSMTABLE"
+                                                         ══ filter (0x2f–0x4a) ══
+0x2f    6e 78 9e 6a a1 b9 65 f4                          seed
+0x37    00 00 00 04                                      segment length = 4
+0x3b    00 00 00 01                                      segment count  = 1
+0x3f    00 00 00 00 00 00 b1 00 00 00 00 a6              12 fingerprints ((1+2) × 4)
+                                                         ══ index (0x4b–0x63) ══
+0x4b    00 00 00 00 00 00 00 00                          block 0 offset    = 0
+0x53    00 00 00 00 00 00 00 2b                          block 0 size      = 43
+0x5b    00 00 00 05                                      first key length  = 5
+0x5f    61 70 70 6c 65                                   first key         = "apple"
+                                                         ══ footer (0x64–0x8f) ══
+0x64    00 00 00 00 00 00 00 4b                          index offset = 75
+0x6c    00 00 00 00 00 00 00 19                          index size   = 25
+0x74    00 00 00 00 00 00 00 1c                          filter size  = 28
+0x7c    90 86 64 68                                      index CRC-32C of 0x4b–0x63
+0x80    02 68 62 cc                                      filter CRC-32C of 0x2f–0x4a
+0x84    00 00 00 02                                      format version = 2
+0x88    4c 53 4d 54 41 42 4c 45                          magic = "LSMTABLE"
 ```
+
+This filter says "maybe" for `apple` and `cat` and "no" for `dog`.
 
 ### WAL record vs SSTable record
 
@@ -315,11 +369,11 @@ offset  bytes                                            meaning
 |---|---|---|
 | Header | 16 bytes | 16 bytes (identical) |
 | Tombstone | high bit of `keyLen` | high bit of `keyLen` |
-| Checksum | CRC-32 (IEEE) per record | CRC-32C per block, plus one for the index |
+| Checksum | CRC-32 (IEEE) per record | CRC-32C per block, plus one each for the filter and index |
 | Order | arrival order | sorted by key |
 | Same key twice | yes (every write is logged) | no (newest version only) |
-| File structure | records only | blocks + index + footer |
-| Magic number / version | none | `LSMTABLE`, version 1 |
+| File structure | records only | blocks + filter + index + footer |
+| Magic number / version | none | `LSMTABLE`, version 2 |
 
 ### Table metadata in two places
 
@@ -332,6 +386,11 @@ different information:
 | Question it answers | "could this table contain the key?" | "which block in this table could?" |
 | Read from | memory (the manifest is loaded at `Open`) | the table file |
 | Used by | `Get` to skip tables; compaction to find overlaps | `Reader.Get` to read one block |
+
+The filter adds a third, finer question between the two: once the manifest
+says a table's key **range** covers the key, the filter asks whether that
+exact **key** is (probably) in the table, before the index is used to pick a
+block.
 
 ---
 
@@ -440,5 +499,3 @@ Only after step 4 may the engine delete WALs or compaction inputs.
 ## Known gaps in the format
 
 - **No WAL magic number or version**: only SSTables are self-identifying.
-- **No Bloom filter**, so every table whose key range covers the key is
-  searched.

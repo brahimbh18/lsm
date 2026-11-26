@@ -8,6 +8,7 @@ import (
 	"io"
 
 	"lsm/internal/memtable"
+	"lsm/internal/storage/filter"
 )
 
 var (
@@ -54,6 +55,7 @@ type Writer struct {
 	firstKey []byte
 	lastKey  []byte
 	index    []byte
+	hashes   []uint64 // key hashes for the filter, 8 bytes per key
 	summary  Summary
 	finished bool
 }
@@ -87,6 +89,7 @@ func (w *Writer) Add(entry memtable.Entry) error {
 	}
 	w.block = appendRecord(w.block, entry)
 	w.lastKey = append(w.lastKey[:0], entry.Key...)
+	w.hashes = append(w.hashes, filter.KeyHash(entry.Key))
 	if w.summary.Entries == 0 {
 		w.summary.Smallest = bytes.Clone(entry.Key)
 	}
@@ -112,15 +115,22 @@ func (w *Writer) Finish() (Summary, error) {
 			return Summary{}, err
 		}
 	}
+	filterData := filter.Build(w.hashes).AppendTo(nil)
+	w.hashes = nil
+	if err := w.write(filterData); err != nil {
+		return Summary{}, err
+	}
 	indexOffset := w.offset
 	if err := w.write(w.index); err != nil {
 		return Summary{}, err
 	}
 	footer := EncodeFooter(Footer{
-		IndexOffset:   indexOffset,
-		IndexSize:     uint64(len(w.index)),
-		IndexChecksum: checksum(w.index),
-		Version:       FormatVersion,
+		IndexOffset:    indexOffset,
+		IndexSize:      uint64(len(w.index)),
+		FilterSize:     uint64(len(filterData)),
+		IndexChecksum:  checksum(w.index),
+		FilterChecksum: checksum(filterData),
+		Version:        FormatVersion,
 	})
 	if err := w.write(footer); err != nil {
 		return Summary{}, err
@@ -260,13 +270,16 @@ func decodeRecordView(data []byte) (memtable.Entry, int, error) {
 }
 
 // EncodeFooter writes the fixed-size footer: index offset (uint64), index
-// size (uint64), index CRC (uint32), format version (uint32), magic (uint64).
+// size (uint64), filter size (uint64), index CRC (uint32), filter CRC
+// (uint32), format version (uint32), magic (uint64).
 func EncodeFooter(footer Footer) []byte {
 	data := make([]byte, FooterSize)
 	binary.BigEndian.PutUint64(data[0:8], footer.IndexOffset)
 	binary.BigEndian.PutUint64(data[8:16], footer.IndexSize)
-	binary.BigEndian.PutUint32(data[16:20], footer.IndexChecksum)
-	binary.BigEndian.PutUint32(data[20:24], footer.Version)
-	binary.BigEndian.PutUint64(data[24:32], Magic)
+	binary.BigEndian.PutUint64(data[16:24], footer.FilterSize)
+	binary.BigEndian.PutUint32(data[24:28], footer.IndexChecksum)
+	binary.BigEndian.PutUint32(data[28:32], footer.FilterChecksum)
+	binary.BigEndian.PutUint32(data[32:36], footer.Version)
+	binary.BigEndian.PutUint64(data[36:44], Magic)
 	return data
 }

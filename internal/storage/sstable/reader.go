@@ -8,6 +8,7 @@ import (
 	"sort"
 
 	"lsm/internal/memtable"
+	"lsm/internal/storage/filter"
 )
 
 var (
@@ -21,6 +22,7 @@ var (
 type Reader struct {
 	source io.ReaderAt
 	index  []IndexEntry
+	filter *filter.Filter
 }
 
 // NewReader validates the footer (magic, version, bounds) and the index
@@ -38,27 +40,49 @@ func NewReader(source io.ReaderAt, size int64) (*Reader, error) {
 		return nil, err
 	}
 	footerStart := uint64(size - FooterSize)
-	if footer.IndexOffset > footerStart || footer.IndexSize != footerStart-footer.IndexOffset {
+	if footer.IndexOffset > footerStart || footer.IndexSize != footerStart-footer.IndexOffset ||
+		footer.FilterSize > footer.IndexOffset {
 		return nil, ErrMalformedRecord
+	}
+	filterOffset := footer.IndexOffset - footer.FilterSize
+	// Read the filter and the index into separate buffers: the filter keeps
+	// referencing its buffer, while the raw index can be freed once parsed.
+	filterData := make([]byte, footer.FilterSize)
+	if err := readFull(source, filterData, int64(filterOffset)); err != nil {
+		return nil, err
 	}
 	indexData := make([]byte, footer.IndexSize)
 	if err := readFull(source, indexData, int64(footer.IndexOffset)); err != nil {
 		return nil, err
 	}
-	if checksum(indexData) != footer.IndexChecksum {
+	if checksum(indexData) != footer.IndexChecksum || checksum(filterData) != footer.FilterChecksum {
 		return nil, ErrChecksumMismatch
 	}
-	index, err := decodeIndex(indexData, footer.IndexOffset)
+	keyFilter, err := filter.Decode(filterData)
+	if err != nil {
+		return nil, ErrMalformedRecord
+	}
+	index, err := decodeIndex(indexData, filterOffset)
 	if err != nil {
 		return nil, err
 	}
-	return &Reader{source: source, index: index}, nil
+	return &Reader{source: source, index: index, filter: keyFilter}, nil
+}
+
+// MayContain reports whether key may be in the table, using only the filter
+// (no I/O). False means the key is definitely absent.
+func (r *Reader) MayContain(key []byte) bool {
+	return r.filter.Contains(filter.KeyHash(key))
 }
 
 // Get returns the entry stored for key, including tombstones. It binary
 // searches the index for the only block that can hold key and reads just
 // that block. Only the matching record is copied.
 func (r *Reader) Get(key []byte) (memtable.Entry, bool, error) {
+	// The filter rules out most absent keys without reading any block.
+	if !r.MayContain(key) {
+		return memtable.Entry{}, false, nil
+	}
 	// The candidate is the last block whose first key is <= key.
 	blockIndex := sort.Search(len(r.index), func(i int) bool {
 		return bytes.Compare(r.index[i].FirstKey, key) > 0
@@ -253,14 +277,16 @@ func MaxSequence(data []byte) (uint64, error) {
 }
 
 func decodeFooter(data []byte) (Footer, error) {
-	if binary.BigEndian.Uint64(data[24:32]) != Magic {
+	if binary.BigEndian.Uint64(data[36:44]) != Magic {
 		return Footer{}, ErrNotSSTable
 	}
 	footer := Footer{
-		IndexOffset:   binary.BigEndian.Uint64(data[0:8]),
-		IndexSize:     binary.BigEndian.Uint64(data[8:16]),
-		IndexChecksum: binary.BigEndian.Uint32(data[16:20]),
-		Version:       binary.BigEndian.Uint32(data[20:24]),
+		IndexOffset:    binary.BigEndian.Uint64(data[0:8]),
+		IndexSize:      binary.BigEndian.Uint64(data[8:16]),
+		FilterSize:     binary.BigEndian.Uint64(data[16:24]),
+		IndexChecksum:  binary.BigEndian.Uint32(data[24:28]),
+		FilterChecksum: binary.BigEndian.Uint32(data[28:32]),
+		Version:        binary.BigEndian.Uint32(data[32:36]),
 	}
 	if footer.Version != FormatVersion {
 		return Footer{}, ErrUnsupportedVersion

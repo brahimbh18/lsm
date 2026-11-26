@@ -2,6 +2,7 @@ package sstable
 
 import (
 	"bytes"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"sort"
@@ -9,6 +10,7 @@ import (
 	"testing"
 
 	"lsm/internal/memtable"
+	"lsm/internal/storage/filter"
 )
 
 // buildTable builds a multi-block table with keys key-0000, key-0002, ...
@@ -84,8 +86,8 @@ func TestReaderEmptyTable(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(built.Data) != FooterSize {
-		t.Fatalf("empty table size = %d, want %d", len(built.Data), FooterSize)
+	if want := FooterSize + filter.Build(nil).SizeBytes(); len(built.Data) != want {
+		t.Fatalf("empty table size = %d, want %d (empty filter and footer)", len(built.Data), want)
 	}
 	reader := mustReader(t, built.Data)
 	if _, ok, err := reader.Get([]byte("key")); ok || err != nil {
@@ -138,7 +140,8 @@ func TestReaderDetectsCorruption(t *testing.T) {
 	footer := len(clean) - FooterSize
 	index := mustReader(t, clean).index
 	lastBlock := index[len(index)-1]
-	indexOffset := int(lastBlock.Offset+lastBlock.Size) + BlockTrailerSize
+	filterOffset := int(lastBlock.Offset+lastBlock.Size) + BlockTrailerSize
+	indexOffset := int(binary.BigEndian.Uint64(clean[footer : footer+8]))
 
 	t.Run("block byte flipped", func(t *testing.T) {
 		data := mutate(func(data []byte) { data[20] ^= 0xff })
@@ -156,8 +159,9 @@ func TestReaderDetectsCorruption(t *testing.T) {
 		want error
 	}{
 		{"index byte flipped", mutate(func(data []byte) { data[indexOffset+3] ^= 0xff }), ErrChecksumMismatch},
+		{"filter byte flipped", mutate(func(data []byte) { data[filterOffset+20] ^= 0xff }), ErrChecksumMismatch},
 		{"bad magic", mutate(func(data []byte) { data[len(data)-1] ^= 0xff }), ErrNotSSTable},
-		{"unknown version", mutate(func(data []byte) { data[footer+23] = 2 }), ErrUnsupportedVersion},
+		{"unknown version", mutate(func(data []byte) { data[footer+35] = 9 }), ErrUnsupportedVersion},
 		{"truncated", clean[:len(clean)-1], ErrNotSSTable},
 		{"too short", clean[:FooterSize-1], ErrMalformedRecord},
 		{"index offset moved", mutate(func(data []byte) { data[footer+7]++ }), ErrMalformedRecord},
@@ -192,4 +196,31 @@ func TestIterFromStartsAtFirstKeyAtOrAfterStart(t *testing.T) {
 	if it := reader.IterFrom([]byte("zzz")); it.Next() {
 		t.Fatalf("IterFrom past the end yielded %q", it.Entry().Key)
 	}
+}
+
+// TestFilterSkipsBlockReadsForAbsentKeys counts bytes read: absent keys that
+// fall inside the table's key range should almost never read a block.
+func TestFilterSkipsBlockReadsForAbsentKeys(t *testing.T) {
+	data, _ := buildTable(t, 2000) // keys key-0000, key-0002, ...
+	source := &countingReaderAt{data: data}
+	reader, err := NewReader(source, int64(len(data)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	opened := source.read.Load()
+	blockReads := 0
+	for index := range 2000 {
+		before := source.read.Load()
+		key := fmt.Appendf(nil, "key-%04d", index*2+1) // odd: never in the table
+		if _, ok, err := reader.Get(key); ok || err != nil {
+			t.Fatalf("Get(%s) = %v, %v", key, ok, err)
+		}
+		if source.read.Load() > before {
+			blockReads++
+		}
+	}
+	if blockReads > 30 { // about 0.39% of 2000 is 8
+		t.Fatalf("%d of 2000 absent-key lookups read a block (opened with %d bytes)", blockReads, opened)
+	}
+	t.Logf("%d of 2000 absent-key lookups read a block", blockReads)
 }

@@ -750,10 +750,12 @@ func TestCompactionRunsOneLevelPerFlush(t *testing.T) {
 	db, err := Open(Options{
 		DataDir:         directory,
 		MemTableMaxSize: 1,
+		// L1 holds 200 bytes: one single-key table (~127 bytes with its
+		// filter) fits; two do not, so one of them moves on to L2.
 		CompactionPolicy: compaction.CompactionPolicy{
 			L0TargetBytes:   1,
 			L0FileTrigger:   100,
-			LevelMultiplier: 100,
+			LevelMultiplier: 200,
 		},
 	})
 	if err != nil {

@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"lsm/internal/memtable"
+	"lsm/internal/storage/filter"
 )
 
 func TestEncodeRecord(t *testing.T) {
@@ -176,29 +177,45 @@ func TestBuilderSSTableLayout(t *testing.T) {
 		offset += len(encoded) + BlockTrailerSize
 	}
 
-	// Index directly after the last block.
-	if !bytes.Equal(data[offset:offset+len(wantIndex)], wantIndex) {
+	// Footer: index offset, index size, filter size, index CRC, filter
+	// CRC, version, magic.
+	footer := data[len(data)-FooterSize:]
+	filterSize := binary.BigEndian.Uint64(footer[16:24])
+	filterData := data[offset : offset+int(filterSize)]
+	indexOffset := offset + int(filterSize)
+
+	// Filter directly after the last block, then the index.
+	keyFilter, err := filter.Decode(filterData)
+	if err != nil {
+		t.Fatalf("filter block does not decode: %v", err)
+	}
+	for _, entry := range entries {
+		if !keyFilter.Contains(filter.KeyHash(entry.Key)) {
+			t.Fatalf("filter does not contain %q", entry.Key)
+		}
+	}
+	if !bytes.Equal(data[indexOffset:indexOffset+len(wantIndex)], wantIndex) {
 		t.Fatal("index bytes do not match")
 	}
-
-	// Footer: index offset, index size, index CRC, version, magic.
-	footer := data[len(data)-FooterSize:]
-	if len(data) != offset+len(wantIndex)+FooterSize {
-		t.Fatalf("table size = %d, want %d", len(data), offset+len(wantIndex)+FooterSize)
+	if len(data) != indexOffset+len(wantIndex)+FooterSize {
+		t.Fatalf("table size = %d, want %d", len(data), indexOffset+len(wantIndex)+FooterSize)
 	}
-	if got := binary.BigEndian.Uint64(footer[0:8]); got != uint64(offset) {
-		t.Fatalf("footer index offset = %d, want %d", got, offset)
+	if got := binary.BigEndian.Uint64(footer[0:8]); got != uint64(indexOffset) {
+		t.Fatalf("footer index offset = %d, want %d", got, indexOffset)
 	}
 	if got := binary.BigEndian.Uint64(footer[8:16]); got != uint64(len(wantIndex)) {
 		t.Fatalf("footer index size = %d, want %d", got, len(wantIndex))
 	}
-	if got := binary.BigEndian.Uint32(footer[16:20]); got != crc(wantIndex) {
+	if got := binary.BigEndian.Uint32(footer[24:28]); got != crc(wantIndex) {
 		t.Fatalf("footer index CRC = %08x", got)
 	}
-	if got := binary.BigEndian.Uint32(footer[20:24]); got != FormatVersion {
+	if got := binary.BigEndian.Uint32(footer[28:32]); got != crc(filterData) {
+		t.Fatalf("footer filter CRC = %08x", got)
+	}
+	if got := binary.BigEndian.Uint32(footer[32:36]); got != FormatVersion {
 		t.Fatalf("footer version = %d, want %d", got, FormatVersion)
 	}
-	if got := string(footer[24:32]); got != "LSMTABLE" {
+	if got := string(footer[36:44]); got != "LSMTABLE" {
 		t.Fatalf("footer magic = %q, want LSMTABLE", got)
 	}
 }
