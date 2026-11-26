@@ -32,6 +32,12 @@ type ClusterAdmin interface {
 	Members() string
 }
 
+// ShardAdmin is implemented by sharded stores: SHARD <subcommand> <args>
+// runs a per-shard admin command and returns its text as a bulk string.
+type ShardAdmin interface {
+	ShardCommand(args [][]byte) (string, error)
+}
+
 // ShardLister is implemented by sharded stores; SHARDS returns the shard
 // map, one shard per line.
 type ShardLister interface {
@@ -217,6 +223,16 @@ func (s *Server) dispatch(cmd protocol.Command, out []byte) ([]byte, bool) {
 	switch name {
 	case "CLUSTER":
 		return s.cluster(cmd, out), false
+	case "SHARD":
+		admin, ok := s.store.(ShardAdmin)
+		if !ok {
+			return protocol.Error(out, []byte("ERR SHARD is not available on this server")), false
+		}
+		reply, err := admin.ShardCommand(cmd.Args)
+		if err != nil {
+			return storeError(out, err), false
+		}
+		return protocol.Bulk(out, []byte(reply)), false
 	case "SHARDS":
 		lister, ok := s.store.(ShardLister)
 		if !ok {

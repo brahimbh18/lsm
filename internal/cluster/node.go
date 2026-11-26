@@ -62,7 +62,9 @@ type Config struct {
 	// Replicas is how many replicas each shard gets (default
 	// DefaultReplicas, fewer if the cluster has fewer nodes).
 	Replicas int
-	Logf     func(format string, args ...any)
+	// SplitKeys is the key count at which a shard splits in two (0: never).
+	SplitKeys int
+	Logf      func(format string, args ...any)
 }
 
 // metaGroup is the Raft group holding the shard map and the node list.
@@ -86,6 +88,7 @@ type Node struct {
 
 	groupsMu sync.RWMutex
 	groups   map[uint64]*group // data groups hosted here
+	seeding  map[uint64]bool   // split children being seeded (not startable)
 
 	mapMu      sync.Mutex
 	cachedMap  shard.Map
@@ -122,7 +125,8 @@ func Start(config Config) (n *Node, err error) {
 			return nil, err
 		}
 	}
-	n = &Node{config: config, served: make(chan error, 1), groups: make(map[uint64]*group), stop: make(chan struct{})}
+	n = &Node{config: config, served: make(chan error, 1), groups: make(map[uint64]*group),
+		seeding: make(map[uint64]bool), stop: make(chan struct{})}
 	defer func() {
 		if err != nil {
 			n.close()

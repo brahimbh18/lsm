@@ -59,9 +59,12 @@ func (n *Node) openGroup(id uint64, bootstrap []raft.NodeID, onConf func(raft.Co
 	}
 	// The engine needs no per-write fsync: the Raft log is fsynced and the
 	// applied index is stored atomically with the data (see kv.Machine).
-	machine, err := kv.Open(filepath.Join(dir, "db"), engine.Options{SyncPolicy: engine.SyncPolicyNever})
+	machine, err := kv.Open(filepath.Join(dir, "db"), kvOptions())
 	if err != nil {
 		return nil, err
+	}
+	if id != metaGroup {
+		machine.SetSplitHooks(n.splitHooks())
 	}
 	node, err := raftnode.Start(raftnode.Config{
 		ID: n.config.ID, Peers: bootstrap, Dir: filepath.Join(dir, "raft"),
@@ -74,6 +77,11 @@ func (n *Node) openGroup(id uint64, bootstrap []raft.NodeID, onConf func(raft.Co
 	}
 	return &group{id: id, dir: dir, node: node, machine: machine,
 		store: kv.NewStore(node, machine, n.addrs.clientAddr)}, nil
+}
+
+// kvOptions are the engine options of every group's state machine.
+func kvOptions() engine.Options {
+	return engine.Options{SyncPolicy: engine.SyncPolicyNever}
 }
 
 // close stops the group's Raft node and engine.

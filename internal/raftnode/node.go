@@ -253,28 +253,40 @@ func (n *Node) ProposeConfChange(ctx context.Context, change raft.ConfChange) er
 // node stops, or ctx's error. After a ctx error the entry may still commit
 // later.
 func (n *Node) Propose(ctx context.Context, data []byte) error {
-	return n.submit(ctx, proposal{data: data})
+	_, err := n.ProposeIndex(ctx, data)
+	return err
+}
+
+// ProposeIndex is Propose, also returning the entry's log index once it is
+// applied, so the caller can ask the state machine about its outcome.
+func (n *Node) ProposeIndex(ctx context.Context, data []byte) (uint64, error) {
+	return n.submitIndex(ctx, proposal{data: data})
 }
 
 func (n *Node) submit(ctx context.Context, p proposal) error {
+	_, err := n.submitIndex(ctx, p)
+	return err
+}
+
+func (n *Node) submitIndex(ctx context.Context, p proposal) (uint64, error) {
 	reply := make(chan proposeResult, 1)
 	p.reply = reply
 	select {
 	case n.proposals <- p:
 	case <-n.done:
-		return ErrStopped
+		return 0, ErrStopped
 	case <-ctx.Done():
-		return ctx.Err()
+		return 0, ctx.Err()
 	}
 	result := <-reply
 	if result.err != nil {
-		return result.err
+		return 0, result.err
 	}
 	select {
 	case err := <-result.done:
-		return err
+		return result.index, err
 	case <-ctx.Done():
-		return ctx.Err()
+		return 0, ctx.Err()
 	}
 }
 

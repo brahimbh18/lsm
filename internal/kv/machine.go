@@ -44,10 +44,14 @@ type Machine struct {
 	dir     string
 	options engine.Options
 
-	// mu guards db (replaced by Restore) and applied.
+	// mu guards db (replaced by Restore), applied, the range, and hooks.
 	mu      sync.RWMutex
 	db      *engine.DB
 	applied uint64
+	// start and end are this shard's key range (see split.go).
+	start, end []byte
+	hooks      SplitHooks
+	rejected   map[uint64]struct{}
 	// cond wakes WaitApplied whenever applied moves.
 	cond *sync.Cond
 }
@@ -93,7 +97,17 @@ func (m *Machine) openLocked() error {
 		}
 		applied = binary.BigEndian.Uint64(value)
 	}
-	m.db, m.applied = db, applied
+	start, end := []byte{}, []byte(nil)
+	if value, ok, err := db.Get(rangeKey); err != nil {
+		db.Close()
+		return err
+	} else if ok {
+		if start, end, err = decodeRange(value); err != nil {
+			db.Close()
+			return err
+		}
+	}
+	m.db, m.applied, m.start, m.end = db, applied, start, end
 	return nil
 }
 
@@ -118,13 +132,32 @@ func (m *Machine) Applied() uint64 {
 
 // Apply applies committed entries in one atomic batch. No-op entries only
 // advance the applied index. A command that does not decode is skipped and
-// logged: it was committed, so every node skips it the same way.
+// logged: it was committed, so every node skips it the same way. So is a
+// command with a key outside this shard's range (recorded, see Rejected);
+// that happens when a split moved the key away after the client was routed
+// here. A split op is applied on its own, between the batches before and
+// after it.
 func (m *Machine) Apply(entries []raft.Entry) error {
 	if len(entries) == 0 {
 		return nil
 	}
 	var batch engine.Batch
-	for _, entry := range entries {
+	write := func(applied uint64) error {
+		batch.Put(appliedKey, binary.BigEndian.AppendUint64(nil, applied))
+		m.mu.RLock()
+		err := m.db.Write(&batch)
+		m.mu.RUnlock()
+		batch.Reset()
+		if err != nil {
+			return err
+		}
+		m.mu.Lock()
+		m.applied = applied
+		m.cond.Broadcast()
+		m.mu.Unlock()
+		return nil
+	}
+	for position, entry := range entries {
 		if entry.Type == raft.EntryConfChange {
 			if change, err := raft.DecodeConfChange(entry.Data); err == nil {
 				if change.Type == raft.ConfRemove {
@@ -143,6 +176,31 @@ func (m *Machine) Apply(entries []raft.Entry) error {
 			log.Printf("kv: skipping entry %d: %v", entry.Index, err)
 			continue
 		}
+		if len(command.Ops) == 1 && command.Ops[0].Split != nil {
+			if position > 0 {
+				if err := write(entries[position-1].Index); err != nil {
+					return err
+				}
+			}
+			if err := m.split(entry.Index, command.Ops[0].Key, *command.Ops[0].Split); err != nil {
+				return err
+			}
+			continue
+		}
+		m.mu.RLock()
+		inRange := true
+		for _, op := range command.Ops {
+			if op.Split != nil || !m.inRangeLocked(op.Key) && !bytes.HasPrefix(op.Key, []byte(ReservedPrefix)) {
+				inRange = false
+			}
+		}
+		m.mu.RUnlock()
+		if !inRange {
+			m.mu.Lock()
+			m.rejectLocked(entry.Index)
+			m.mu.Unlock()
+			continue
+		}
 		for _, op := range command.Ops {
 			if bytes.HasPrefix(op.Key, []byte(ReservedPrefix)) {
 				continue // never let a command overwrite internal state
@@ -155,18 +213,10 @@ func (m *Machine) Apply(entries []raft.Entry) error {
 		}
 	}
 	last := entries[len(entries)-1].Index
-	batch.Put(appliedKey, binary.BigEndian.AppendUint64(nil, last))
-	m.mu.RLock()
-	err := m.db.Write(&batch)
-	m.mu.RUnlock()
-	if err != nil {
-		return err
+	if m.Applied() == last {
+		return nil // the last entry was a split, already written
 	}
-	m.mu.Lock()
-	m.applied = last
-	m.cond.Broadcast()
-	m.mu.Unlock()
-	return nil
+	return write(last)
 }
 
 // Members returns the addresses recorded for members added by membership

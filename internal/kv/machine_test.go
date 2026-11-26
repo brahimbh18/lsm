@@ -335,3 +335,92 @@ func TestRestoreRejectsPathsOutsideTheDatabase(t *testing.T) {
 		t.Fatal("untar accepted a path outside the target directory")
 	}
 }
+
+func TestSplitMovesTheUpperHalfAndRejectsLateWrites(t *testing.T) {
+	parent := openMachine(t, t.TempDir())
+	defer parent.Close()
+	var entries []raft.Entry
+	for index, key := range []string{"a", "c", "m", "p", "z"} {
+		entries = append(entries, raft.Entry{Index: uint64(index + 1), Term: 1, Data: put(key, key+"!").Encode()})
+	}
+	parent.Apply(entries)
+
+	var seeded *Machine
+	committed := uint64(0)
+	parent.SetSplitHooks(SplitHooks{
+		Prepare: func(p *Machine, child uint64, peers []raft.NodeID, key, end []byte) error {
+			seeded = openMachine(t, t.TempDir())
+			return seeded.SeedFrom(p, key, end, 1)
+		},
+		Committed: func(child uint64, peers []raft.NodeID) { committed = child },
+	})
+	split := Command{Ops: []Op{{Key: []byte("m"), Split: &Split{Child: 7, Peers: []raft.NodeID{1, 2, 3}}}}}
+	// A late write to a key that moved, ordered after the split.
+	late := put("q", "late")
+	if err := parent.Apply([]raft.Entry{{Index: 6, Term: 1, Data: split.Encode()}, {Index: 7, Term: 1, Data: late.Encode()}}); err != nil {
+		t.Fatal(err)
+	}
+	defer seeded.Close()
+	if committed != 7 || parent.Applied() != 7 {
+		t.Fatalf("committed child %d, applied %d; want child 7, applied 7", committed, parent.Applied())
+	}
+	start, end := parent.Range()
+	if len(start) != 0 || string(end) != "m" {
+		t.Fatalf("parent range = [%q, %q), want [\"\", \"m\")", start, end)
+	}
+	for _, key := range []string{"m", "p", "z"} {
+		if _, ok, _ := parent.Get([]byte(key)); ok {
+			t.Fatalf("parent still has %q after the split", key)
+		}
+		if value, ok, _ := seeded.Get([]byte(key)); !ok || string(value) != key+"!" {
+			t.Fatalf("child Get(%q) = %q, %v", key, value, ok)
+		}
+	}
+	if _, ok, _ := seeded.Get([]byte("a")); ok {
+		t.Fatal("child got a key below the split point")
+	}
+	if !parent.Rejected(7) {
+		t.Fatal("the write to a moved key was not reported as rejected")
+	}
+	if child, key, _ := parent.LastSplit(); child != 7 || string(key) != "m" {
+		t.Fatalf("LastSplit = %d, %q", child, key)
+	}
+	if seeded.Applied() != 1 {
+		t.Fatalf("child applied = %d, want 1 (its seed snapshot index)", seeded.Applied())
+	}
+}
+
+func TestRangeSurvivesReopen(t *testing.T) {
+	dir := t.TempDir()
+	machine := openMachine(t, dir)
+	machine.SetSplitHooks(SplitHooks{Prepare: func(*Machine, uint64, []raft.NodeID, []byte, []byte) error { return nil }})
+	machine.Apply([]raft.Entry{{Index: 1, Term: 1, Data: Command{Ops: []Op{{Key: []byte("k"), Split: &Split{Child: 2, Peers: []raft.NodeID{1}}}}}.Encode()}})
+	machine.Close()
+	machine = openMachine(t, dir)
+	defer machine.Close()
+	if _, end := machine.Range(); string(end) != "k" || machine.InRange([]byte("k")) || !machine.InRange([]byte("j")) {
+		t.Fatalf("range after reopen ends at %q", end)
+	}
+}
+
+func TestStatsFindsTheMiddleKey(t *testing.T) {
+	machine := openMachine(t, t.TempDir())
+	defer machine.Close()
+	var entries []raft.Entry
+	for index := range 10 {
+		entries = append(entries, raft.Entry{Index: uint64(index + 1), Term: 1, Data: put(fmt.Sprintf("k%02d", index), "v").Encode()})
+	}
+	machine.Apply(entries)
+	keys, middle, err := machine.Stats()
+	if err != nil || keys != 10 || string(middle) != "k05" {
+		t.Fatalf("Stats = %d, %q, %v; want 10, k05", keys, middle, err)
+	}
+}
+
+func TestSplitCommandRoundTrip(t *testing.T) {
+	command := Command{Ops: []Op{{Key: []byte("m"), Split: &Split{Child: 9, Peers: []raft.NodeID{1, 4}}}}}
+	got, err := DecodeCommand(command.Encode())
+	if err != nil || !reflect.DeepEqual(got, command) {
+		t.Fatalf("round trip = %+v, %v", got, err)
+	}
+}

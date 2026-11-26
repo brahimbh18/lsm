@@ -42,6 +42,7 @@ func main() {
 	tick := flag.Duration("tick", 100*time.Millisecond, "Raft tick; elections take 10-20 ticks")
 	snapshotEvery := flag.Uint64("snapshot-every", 10000, "applied entries between snapshots (log compaction)")
 	join := flag.Bool("join", false, "start outside the group and wait for a member to run CLUSTER ADD for this node")
+	splitKeys := flag.Int("split-keys", 100000, "split a shard in two when it holds this many keys (0: never)")
 	flag.Parse()
 
 	raftAddrs, err := cluster.ParseAddrs(*raftList)
@@ -64,7 +65,7 @@ func main() {
 	node, err := cluster.Start(cluster.Config{
 		ID: raft.NodeID(*id), RaftAddrs: raftAddrs, ClientAddrs: clientAddrs,
 		RaftListen: *raftListen, ClientListen: *clientListen,
-		DataDir: *dataDir, TickInterval: *tick, SnapshotEvery: *snapshotEvery, Join: *join,
+		DataDir: *dataDir, TickInterval: *tick, SnapshotEvery: *snapshotEvery, Join: *join, SplitKeys: *splitKeys,
 	})
 	if err != nil {
 		log.Fatalf("start node %d: %v", *id, err)

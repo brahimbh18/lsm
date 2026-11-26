@@ -1,4 +1,4 @@
-package client
+package client_test
 
 import (
 	"fmt"
@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"lsm/internal/client"
 	"lsm/internal/cluster"
 	"lsm/internal/raft"
 )
@@ -45,7 +46,7 @@ func TestClientFollowsRedirectsAndSurvivesFailover(t *testing.T) {
 		}
 	}()
 
-	c := New(seeds...)
+	c := client.New(seeds...)
 	if err := c.Set("a", "1"); err != nil {
 		t.Fatal(err)
 	}
@@ -71,7 +72,7 @@ func TestClientFollowsRedirectsAndSurvivesFailover(t *testing.T) {
 		t.Fatalf("Del(a) = %d, %v; want 1", n, err)
 	}
 	for _, node := range nodes {
-		fields, err := Status(node.ClientAddr())
+		fields, err := client.Status(node.ClientAddr())
 		if err != nil || fields["role"] == "" || fields["term"] == "" {
 			t.Fatalf("Status = %v, %v", fields, err)
 		}
@@ -79,9 +80,9 @@ func TestClientFollowsRedirectsAndSurvivesFailover(t *testing.T) {
 }
 
 func TestClientGivesUpWhenNothingAnswers(t *testing.T) {
-	c := New(freeAddr(t))
+	c := client.New(freeAddr(t))
 	c.Timeout = 200 * time.Millisecond
-	if err := c.Set("k", "v"); err != ErrUnavailable {
-		t.Fatalf("Set with no server: err = %v, want %v", err, ErrUnavailable)
+	if err := c.Set("k", "v"); err != client.ErrUnavailable {
+		t.Fatalf("Set with no server: err = %v, want %v", err, client.ErrUnavailable)
 	}
 }

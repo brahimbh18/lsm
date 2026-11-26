@@ -33,6 +33,7 @@ func main() {
 	basePort := flag.Int("port", 27000, "first port; node i uses port+i (raft) and port+100+i (clients)")
 	seed := flag.Int64("seed", time.Now().UnixNano(), "random seed")
 	snapshotEvery := flag.Int("snapshot-every", 500, "passed to lsm-node: small values exercise snapshots constantly")
+	splitKeys := flag.Int("split-keys", 2000, "passed to lsm-node: small values exercise shard splits constantly")
 	flag.Parse()
 
 	if *dir == "" {
@@ -46,7 +47,7 @@ func main() {
 	random := rand.New(rand.NewSource(*seed))
 	log.Printf("chaos: %d nodes, %v, %d writers, seed %d, data in %s", *size, *duration, *writers, *seed, *dir)
 
-	c := &chaosCluster{binary: *binary, dir: *dir, size: *size, procs: map[int]*exec.Cmd{}, snapshotEvery: *snapshotEvery}
+	c := &chaosCluster{binary: *binary, dir: *dir, size: *size, procs: map[int]*exec.Cmd{}, snapshotEvery: *snapshotEvery, splitKeys: *splitKeys}
 	var raftList, clientList []string
 	for i := 1; i <= *size; i++ {
 		raftList = append(raftList, fmt.Sprintf("%d=127.0.0.1:%d", i, *basePort+i))
@@ -134,6 +135,9 @@ func main() {
 	})
 	log.Printf("chaos: %d kills, %d restarts; %d acknowledged writes checked, %d unsure; lost %d, wrong %d",
 		kills, restarts, checked, unsure.Load(), lost, wrong)
+	if shards, err := checker.Do("SHARDS"); err == nil {
+		log.Printf("chaos: %d shards at the end", strings.Count(shards.Text, "\r\n"))
+	}
 	if lost > 0 || wrong > 0 {
 		os.Exit(1)
 	}
@@ -146,6 +150,7 @@ type chaosCluster struct {
 	raftList, clientList string
 	clientAddrs          []string
 	snapshotEvery        int
+	splitKeys            int
 	mu                   sync.Mutex
 	procs                map[int]*exec.Cmd
 }
@@ -157,7 +162,7 @@ func (c *chaosCluster) start(i int) {
 	}
 	cmd := exec.Command(c.binary, "--id", fmt.Sprint(i), "--raft", c.raftList, "--clients", c.clientList,
 		"--data-dir", filepath.Join(c.dir, fmt.Sprintf("node%d", i)), "--tick", "20ms",
-		"--snapshot-every", fmt.Sprint(c.snapshotEvery))
+		"--snapshot-every", fmt.Sprint(c.snapshotEvery), "--split-keys", fmt.Sprint(c.splitKeys))
 	cmd.Stdout, cmd.Stderr = logFile, logFile
 	if err := cmd.Start(); err != nil {
 		log.Fatalf("start node %d: %v", i, err)

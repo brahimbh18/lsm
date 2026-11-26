@@ -1,6 +1,7 @@
 package cluster
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
@@ -61,6 +62,9 @@ func (n *Node) startGroup(id uint64, bootstrap []raft.NodeID) (*group, error) {
 	defer n.groupsMu.Unlock()
 	if g, ok := n.groups[id]; ok {
 		return g, nil
+	}
+	if n.seeding[id] {
+		return nil, fmt.Errorf("cluster: shard %d is being seeded by a split", id)
 	}
 	g, err := n.openGroup(id, bootstrap, nil)
 	if err != nil {

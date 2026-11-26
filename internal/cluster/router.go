@@ -124,12 +124,14 @@ func (e respError) Error() string { return string(e) }
 func (e respError) RESP() string  { return string(e) }
 
 // coordinate runs on every node and acts only on the meta group's leader.
-// For now it creates the first shard when the map is empty: the whole key
-// space in one group, replicated on up to defaultReplicas meta voters.
+// It creates the first shard when the map is empty (the whole key space in
+// one group, replicated on up to Config.Replicas meta voters), then keeps
+// the map in line with splits (see reconcileSplits).
 func (n *Node) coordinate() {
 	defer n.background.Done()
 	ticker := time.NewTicker(n.config.TickInterval)
 	defer ticker.Stop()
+	rounds := 0
 	for {
 		select {
 		case <-n.stop:
@@ -141,7 +143,15 @@ func (n *Node) coordinate() {
 			continue
 		}
 		m, err := n.shardMap()
-		if err != nil || len(m.Shards) > 0 {
+		if err != nil {
+			continue
+		}
+		if len(m.Shards) > 0 {
+			// Every few ticks: record finished splits, start needed ones.
+			rounds++
+			if n.config.SplitKeys > 0 && rounds%5 == 0 {
+				n.reconcileSplits(m)
+			}
 			continue
 		}
 		replicas := slices.Clone(status.Voters)

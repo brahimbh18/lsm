@@ -10,6 +10,7 @@ import (
 
 	"lsm/internal/fsutil"
 	"lsm/internal/raft"
+	"lsm/internal/raftstore"
 )
 
 // The state machine's latest snapshot is kept in one file next to the Raft
@@ -54,6 +55,31 @@ func writeSnapshot(dir string, snapshot raft.Snapshot) error {
 		return err
 	}
 	return fsutil.SyncDir(dir)
+}
+
+// Seed initializes a new group's Raft state in dir from a snapshot: the
+// snapshot file, and a Raft log that starts after it with the snapshot's
+// term and commit index. A node started on dir then begins with the
+// snapshot's state applied, and any replica missing that state (a node
+// added later) receives the snapshot from the leader. Every replica seeded
+// with the same snapshot starts identical.
+func Seed(dir string, snapshot raft.Snapshot) error {
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return err
+	}
+	if err := writeSnapshot(dir, snapshot); err != nil {
+		return err
+	}
+	store, _, err := raftstore.Open(dir)
+	if err != nil {
+		return err
+	}
+	err = store.Save(raft.Ready{Snapshot: &snapshot, HardStateChanged: true,
+		HardState: raft.HardState{Term: snapshot.Term, Commit: snapshot.Index}})
+	if closeErr := store.Close(); err == nil {
+		err = closeErr
+	}
+	return err
 }
 
 // readSnapshot loads the snapshot file; a missing file is a zero snapshot.

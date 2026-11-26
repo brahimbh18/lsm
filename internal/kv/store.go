@@ -3,6 +3,7 @@ package kv
 import (
 	"bytes"
 	"context"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"strings"
@@ -108,23 +109,88 @@ func (s *Store) Get(key []byte) ([]byte, bool, error) {
 	if bytes.HasPrefix(key, []byte(ReservedPrefix)) {
 		return nil, false, clientError("ERR keys starting with \\x00raft/ are reserved")
 	}
+	if !s.machine.InRange(key) {
+		return nil, false, errMoved
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), s.timeout)
 	defer cancel()
 	if err := s.node.ReadBarrier(ctx); err != nil {
 		return nil, false, s.translate(err)
 	}
+	if !s.machine.InRange(key) {
+		return nil, false, errMoved // split while we waited
+	}
 	return s.machine.Get(key)
 }
+
+// errMoved means a split moved the key to another shard after the client's
+// routing decision; the shard map catches up shortly.
+var errMoved = clientError("TRYAGAIN the key moved to another shard; retry")
 
 func (s *Store) propose(command Command) error {
 	for _, op := range command.Ops {
 		if bytes.HasPrefix(op.Key, []byte(ReservedPrefix)) {
 			return clientError("ERR keys starting with \\x00raft/ are reserved")
 		}
+		if !s.machine.InRange(op.Key) {
+			return errMoved
+		}
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), s.timeout)
 	defer cancel()
+	index, err := s.node.ProposeIndex(ctx, command.Encode())
+	if err == nil && s.machine.Rejected(index) {
+		// A split committed before this write: it was not applied here.
+		return errMoved
+	}
+	return s.translate(err)
+}
+
+// Info describes the shard as of now (leader only): range, key count, a
+// middle key, members, and the last split. Fields are "name:value" lines.
+func (s *Store) Info() (string, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), s.timeout)
+	defer cancel()
+	if err := s.node.ReadBarrier(ctx); err != nil {
+		return "", s.translate(err)
+	}
+	start, end := s.machine.Range()
+	keys, middle, err := s.machine.Stats()
+	if err != nil {
+		return "", err
+	}
+	child, splitKey, err := s.machine.LastSplit()
+	if err != nil {
+		return "", err
+	}
+	status := s.node.Status()
+	hexOrNil := func(b []byte) string {
+		if b == nil {
+			return "-"
+		}
+		return hex.EncodeToString(b)
+	}
+	return fmt.Sprintf("start:%s\r\nend:%s\r\nkeys:%d\r\nmiddle:%s\r\nvoters:%s\r\nlearners:%s\r\n"+
+		"split_child:%d\r\nsplit_key:%s\r\n",
+		hex.EncodeToString(start), hexOrNil(end), keys, hexOrNil(middle),
+		joinIDs(status.Voters), joinIDs(status.Learners), child, hexOrNil(splitKey)), nil
+}
+
+// Split proposes splitting the shard at key into a new group child whose
+// initial voters are peers, and returns once applied here.
+func (s *Store) Split(key []byte, child uint64, peers []raft.NodeID) error {
+	ctx, cancel := context.WithTimeout(context.Background(), s.timeout)
+	defer cancel()
+	command := Command{Ops: []Op{{Key: key, Split: &Split{Child: child, Peers: peers}}}}
 	return s.translate(s.node.Propose(ctx, command.Encode()))
+}
+
+func joinIDs(ids []raft.NodeID) string {
+	parts := make([]string, len(ids))
+	for index, id := range ids {
+		parts[index] = fmt.Sprint(id)
+	}
+	return strings.Join(parts, ",")
 }
 
 // translate turns node errors into errors the RESP server shows clients.

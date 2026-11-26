@@ -33,6 +33,7 @@ type testCluster struct {
 	dir           string
 	nodes         map[raft.NodeID]*Node
 	snapshotEvery uint64
+	splitKeys     int
 }
 
 func newTestCluster(t *testing.T, size int) *testCluster {
@@ -60,7 +61,7 @@ func (c *testCluster) start(id raft.NodeID) {
 	node, err := Start(Config{ID: id, RaftAddrs: c.raftAddrs, ClientAddrs: c.clientAddrs,
 		RaftListen: c.raftAddrs[id], ClientListen: c.clientAddrs[id],
 		DataDir: filepath.Join(c.dir, fmt.Sprint(id)), TickInterval: 5 * time.Millisecond,
-		SnapshotEvery: c.snapshotEvery, Logf: func(string, ...any) {}})
+		SnapshotEvery: c.snapshotEvery, SplitKeys: c.splitKeys, Logf: func(string, ...any) {}})
 	if err != nil {
 		c.t.Fatal(err)
 	}
