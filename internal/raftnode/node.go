@@ -1,0 +1,333 @@
+// Package raftnode runs a Raft node: it drives the pure core in
+// internal/raft with a real clock, saves its state with internal/raftstore,
+// sends its messages through a Transport, and applies committed entries to a
+// StateMachine.
+//
+// One goroutine (the loop) owns the Raft core and the store. Everything else
+// talks to it through channels, so the core needs no locks. After every input
+// the loop handles the core's Ready in the required order: save (fsync), then
+// send, then apply.
+package raftnode
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"sync"
+	"time"
+
+	"lsm/internal/raft"
+	"lsm/internal/raftstore"
+)
+
+var (
+	// ErrStopped is returned for proposals on a node that is stopping.
+	ErrStopped = errors.New("raftnode: node stopped")
+	// ErrProposalDropped is returned when a proposal's entry was overwritten
+	// by a new leader before it committed. The command was not applied; the
+	// client may retry it.
+	ErrProposalDropped = errors.New("raftnode: proposal dropped by a new leader")
+)
+
+// NotLeaderError is returned by Propose on a node that is not the leader.
+// Leader is the leader it knows of, or raft.None.
+type NotLeaderError struct {
+	Leader raft.NodeID
+}
+
+func (e *NotLeaderError) Error() string {
+	if e.Leader == raft.None {
+		return "raftnode: not the leader, leader unknown"
+	}
+	return fmt.Sprintf("raftnode: not the leader, leader is node %d", e.Leader)
+}
+
+// Unwrap lets errors.Is(err, raft.ErrNotLeader) match.
+func (e *NotLeaderError) Unwrap() error { return raft.ErrNotLeader }
+
+// Transport delivers messages to other nodes. Send must not block for long:
+// it runs on the node's loop. Delivery is best effort; Raft tolerates lost,
+// duplicated, and reordered messages.
+type Transport interface {
+	Send(messages []raft.Message)
+}
+
+// StateMachine receives committed entries, in log order, once each (after a
+// restart, again from Applied() + 1). It must skip raft.EntryNoop entries
+// but still count them as applied.
+type StateMachine interface {
+	Apply(entries []raft.Entry) error
+	// Applied is the index of the last entry applied, read once at start.
+	Applied() uint64
+}
+
+// Defaults for Config.
+const (
+	DefaultTickInterval  = 100 * time.Millisecond
+	DefaultElectionTick  = 10 // election timeout 1–2 s with the default tick
+	DefaultHeartbeatTick = 1
+	inboxSize            = 4096
+)
+
+// Config configures a node.
+type Config struct {
+	ID    raft.NodeID
+	Peers []raft.NodeID
+	// Dir holds the node's Raft state file.
+	Dir string
+	// TickInterval is the real time of one Raft tick.
+	TickInterval  time.Duration
+	ElectionTick  int
+	HeartbeatTick int
+	Transport     Transport
+	StateMachine  StateMachine
+}
+
+// Node is a running Raft node.
+type Node struct {
+	raft      *raft.Raft
+	store     *raftstore.Store
+	transport Transport
+	machine   StateMachine
+	tick      time.Duration
+
+	inbox     chan raft.Message
+	proposals chan proposal
+	stop      chan struct{}
+	done      chan struct{}
+	stopOnce  sync.Once
+
+	// pending maps a proposed entry's index to its waiter (loop only).
+	pending map[uint64]waiter
+
+	mu     sync.Mutex
+	status raft.Status // copy published by the loop after each step
+	err    error       // fatal loop error, if any
+}
+
+type proposal struct {
+	data  []byte
+	reply chan proposeResult
+}
+
+type proposeResult struct {
+	index uint64
+	term  uint64
+	done  chan error
+	err   error
+}
+
+type waiter struct {
+	term uint64
+	done chan error
+}
+
+// Start opens the node's state from cfg.Dir and starts its loop.
+func Start(cfg Config) (*Node, error) {
+	if cfg.Transport == nil || cfg.StateMachine == nil {
+		return nil, errors.New("raftnode: Transport and StateMachine are required")
+	}
+	if cfg.TickInterval <= 0 {
+		cfg.TickInterval = DefaultTickInterval
+	}
+	if cfg.ElectionTick == 0 {
+		cfg.ElectionTick = DefaultElectionTick
+	}
+	if cfg.HeartbeatTick == 0 {
+		cfg.HeartbeatTick = DefaultHeartbeatTick
+	}
+	store, state, err := raftstore.Open(cfg.Dir)
+	if err != nil {
+		return nil, err
+	}
+	core, err := raft.New(raft.Config{
+		ID: cfg.ID, Peers: cfg.Peers,
+		ElectionTick: cfg.ElectionTick, HeartbeatTick: cfg.HeartbeatTick,
+		// Seed from the clock: identical seeds on every node would give
+		// identical election timeouts and endless split votes.
+		Rand:      newRand(cfg.ID),
+		HardState: state.HardState, Entries: state.Entries,
+		Applied: cfg.StateMachine.Applied(),
+	})
+	if err != nil {
+		_ = store.Close()
+		return nil, err
+	}
+	n := &Node{
+		raft: core, store: store, transport: cfg.Transport, machine: cfg.StateMachine,
+		tick:      cfg.TickInterval,
+		inbox:     make(chan raft.Message, inboxSize),
+		proposals: make(chan proposal),
+		stop:      make(chan struct{}),
+		done:      make(chan struct{}),
+		pending:   make(map[uint64]waiter),
+	}
+	n.status = core.Status()
+	go n.run()
+	return n, nil
+}
+
+// Step hands a message from another node to this node. It never blocks: if
+// the inbox is full the message is dropped, which Raft tolerates.
+func (n *Node) Step(m raft.Message) {
+	select {
+	case n.inbox <- m:
+	default:
+	}
+}
+
+// Propose replicates data and returns once it is committed and applied by
+// this node's state machine. It fails with *NotLeaderError on a follower,
+// ErrProposalDropped if a new leader overwrote the entry, ErrStopped if the
+// node stops, or ctx's error. After a ctx error the entry may still commit
+// later.
+func (n *Node) Propose(ctx context.Context, data []byte) error {
+	reply := make(chan proposeResult, 1)
+	select {
+	case n.proposals <- proposal{data: data, reply: reply}:
+	case <-n.done:
+		return ErrStopped
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	result := <-reply
+	if result.err != nil {
+		return result.err
+	}
+	select {
+	case err := <-result.done:
+		return err
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+// Status returns the node's role, term, leader, and log positions.
+func (n *Node) Status() raft.Status {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	return n.status
+}
+
+// Stop stops the loop, fails waiting proposals with ErrStopped, closes the
+// store, and returns the loop's fatal error, if any.
+func (n *Node) Stop() error {
+	n.stopOnce.Do(func() { close(n.stop) })
+	<-n.done
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	return n.err
+}
+
+// Done is closed when the loop has exited (after Stop, or a fatal error).
+func (n *Node) Done() <-chan struct{} {
+	return n.done
+}
+
+func (n *Node) run() {
+	defer close(n.done)
+	defer func() {
+		for index, w := range n.pending {
+			w.done <- ErrStopped
+			delete(n.pending, index)
+		}
+		if err := n.store.Close(); err != nil {
+			n.fail(err)
+		}
+	}()
+	ticker := time.NewTicker(n.tick)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ticker.C:
+			n.raft.Tick()
+		case m := <-n.inbox:
+			_ = n.raft.Step(m) // only fails for a message addressed elsewhere
+			// Take every message already waiting, so one Ready (one fsync)
+			// covers all of them.
+			for drained := false; !drained; {
+				select {
+				case m := <-n.inbox:
+					_ = n.raft.Step(m)
+				default:
+					drained = true
+				}
+			}
+		case p := <-n.proposals:
+			n.propose(p)
+		case <-n.stop:
+			return
+		}
+		if err := n.handleReady(); err != nil {
+			n.fail(err)
+			return
+		}
+		n.publish()
+	}
+}
+
+// propose hands a proposal to the core and registers its waiter.
+func (n *Node) propose(p proposal) {
+	index, err := n.raft.Propose(p.data)
+	if err != nil {
+		p.reply <- proposeResult{err: &NotLeaderError{Leader: n.raft.Status().Leader}}
+		return
+	}
+	w := waiter{term: n.raft.Status().Term, done: make(chan error, 1)}
+	n.pending[index] = w
+	p.reply <- proposeResult{index: index, term: w.term, done: w.done}
+}
+
+// handleReady processes the core's output until it has nothing left, in the
+// order the core requires: save, send, apply.
+func (n *Node) handleReady() error {
+	for n.raft.HasReady() {
+		rd := n.raft.Ready()
+		if err := n.store.Save(rd); err != nil {
+			return fmt.Errorf("raftnode: save: %w", err)
+		}
+		if len(rd.Messages) > 0 {
+			n.transport.Send(rd.Messages)
+		}
+		if len(rd.CommittedEntries) > 0 {
+			if err := n.machine.Apply(rd.CommittedEntries); err != nil {
+				return fmt.Errorf("raftnode: apply: %w", err)
+			}
+			n.resolve(rd.CommittedEntries)
+		}
+	}
+	return nil
+}
+
+// resolve wakes the proposals whose index was just applied. If the entry at
+// a proposal's index has a different term, a new leader replaced it: that
+// proposal was dropped.
+func (n *Node) resolve(entries []raft.Entry) {
+	for _, entry := range entries {
+		w, ok := n.pending[entry.Index]
+		if !ok {
+			continue
+		}
+		delete(n.pending, entry.Index)
+		if entry.Term == w.term {
+			w.done <- nil
+		} else {
+			w.done <- ErrProposalDropped
+		}
+	}
+}
+
+func (n *Node) publish() {
+	status := n.raft.Status()
+	n.mu.Lock()
+	n.status = status
+	n.mu.Unlock()
+}
+
+func (n *Node) fail(err error) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if n.err == nil {
+		n.err = err
+	}
+}
