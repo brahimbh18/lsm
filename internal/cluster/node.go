@@ -46,13 +46,15 @@ type Config struct {
 	// DataDir holds raft/ (the Raft log) and db/ (the LSM engine).
 	DataDir      string
 	TickInterval time.Duration
-	Logf         func(format string, args ...any)
+	// SnapshotEvery is how many applied entries trigger a snapshot and log
+	// compaction (default raftnode.DefaultSnapshotEvery).
+	SnapshotEvery uint64
+	Logf          func(format string, args ...any)
 }
 
 // Node is a running cluster node.
 type Node struct {
 	config    Config
-	db        *engine.DB
 	machine   *kv.Machine
 	transport *transport.Transport
 	raft      *raftnode.Node
@@ -93,11 +95,7 @@ func Start(config Config) (n *Node, err error) {
 
 	// The engine needs no per-write fsync: the Raft log is fsynced and the
 	// applied index is stored atomically with the data (see kv.Machine).
-	n.db, err = engine.Open(engine.Options{DataDir: filepath.Join(config.DataDir, "db"), SyncPolicy: engine.SyncPolicyNever})
-	if err != nil {
-		return nil, err
-	}
-	n.machine, err = kv.New(n.db)
+	n.machine, err = kv.Open(filepath.Join(config.DataDir, "db"), engine.Options{SyncPolicy: engine.SyncPolicyNever})
 	if err != nil {
 		return nil, err
 	}
@@ -125,6 +123,7 @@ func Start(config Config) (n *Node, err error) {
 	n.raft, err = raftnode.Start(raftnode.Config{
 		ID: config.ID, Peers: ids, Dir: filepath.Join(config.DataDir, "raft"),
 		TickInterval: config.TickInterval, Transport: n.transport.Group(0), StateMachine: n.machine,
+		SnapshotEvery: config.SnapshotEvery,
 	})
 	if err != nil {
 		return nil, err
@@ -179,8 +178,8 @@ func (n *Node) close() error {
 	if n.transport != nil {
 		errs = append(errs, n.transport.Close())
 	}
-	if n.db != nil {
-		errs = append(errs, n.db.Close())
+	if n.machine != nil {
+		errs = append(errs, n.machine.Close())
 	}
 	return errors.Join(errs...)
 }

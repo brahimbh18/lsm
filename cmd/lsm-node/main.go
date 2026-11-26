@@ -32,6 +32,7 @@ func main() {
 	clientListen := flag.String("client-listen", "", "client listen address (default :<port of this node in --clients>)")
 	dataDir := flag.String("data-dir", "./node-data", "directory for the Raft log and the LSM engine")
 	tick := flag.Duration("tick", 100*time.Millisecond, "Raft tick; elections take 10-20 ticks")
+	snapshotEvery := flag.Uint64("snapshot-every", 10000, "applied entries between snapshots (log compaction)")
 	flag.Parse()
 
 	raftAddrs, err := cluster.ParseAddrs(*raftList)
@@ -54,7 +55,7 @@ func main() {
 	node, err := cluster.Start(cluster.Config{
 		ID: raft.NodeID(*id), RaftAddrs: raftAddrs, ClientAddrs: clientAddrs,
 		RaftListen: *raftListen, ClientListen: *clientListen,
-		DataDir: *dataDir, TickInterval: *tick,
+		DataDir: *dataDir, TickInterval: *tick, SnapshotEvery: *snapshotEvery,
 	})
 	if err != nil {
 		log.Fatalf("start node %d: %v", *id, err)

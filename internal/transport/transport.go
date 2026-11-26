@@ -30,8 +30,9 @@ import (
 const (
 	frameHeaderSize  = 8
 	defaultQueueSize = 1024
-	// DefaultMaxFrameSize bounds one frame (and one message).
-	DefaultMaxFrameSize = 64 << 20
+	// DefaultMaxFrameSize bounds one frame (and one message). A snapshot is
+	// sent as one message, so this also bounds the state machine's size.
+	DefaultMaxFrameSize = 1 << 30
 	dialTimeout         = 2 * time.Second
 	writeTimeout        = 5 * time.Second
 	maxBackoff          = time.Second

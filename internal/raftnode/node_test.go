@@ -2,8 +2,10 @@ package raftnode
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"slices"
 	"sync"
@@ -63,7 +65,36 @@ func (r *recorder) Apply(entries []raft.Entry) error {
 	return nil
 }
 
-func (r *recorder) Applied() uint64 { return 0 } // rebuilt from the log on restart
+// Applied is 0 at start: a restarted recorder is rebuilt from the snapshot
+// file and the log, like a state machine that keeps nothing on disk.
+func (r *recorder) Applied() uint64 {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.applied
+}
+
+type recorderSnapshot struct {
+	Applied uint64
+	Data    []string
+}
+
+func (r *recorder) Snapshot() ([]byte, uint64, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	data, err := json.Marshal(recorderSnapshot{Applied: r.applied, Data: r.data})
+	return data, r.applied, err
+}
+
+func (r *recorder) Restore(data []byte) error {
+	var snapshot recorderSnapshot
+	if err := json.Unmarshal(data, &snapshot); err != nil {
+		return err
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.applied, r.data = snapshot.Applied, snapshot.Data
+	return nil
+}
 
 func (r *recorder) snapshot() []string {
 	r.mu.Lock()
@@ -72,11 +103,12 @@ func (r *recorder) snapshot() []string {
 }
 
 type cluster struct {
-	t        *testing.T
-	ids      []raft.NodeID
-	dir      string
-	hub      *hub
-	machines map[raft.NodeID]*recorder
+	t             *testing.T
+	snapshotEvery uint64
+	ids           []raft.NodeID
+	dir           string
+	hub           *hub
+	machines      map[raft.NodeID]*recorder
 }
 
 func newCluster(t *testing.T, size int) *cluster {
@@ -106,6 +138,7 @@ func (c *cluster) start(id raft.NodeID) {
 		ID: id, Peers: c.ids, Dir: filepath.Join(c.dir, fmt.Sprint(id)),
 		TickInterval: 2 * time.Millisecond, ElectionTick: 10, HeartbeatTick: 1,
 		Transport: memoryTransport{hub: c.hub, from: id}, StateMachine: machine,
+		SnapshotEvery: c.snapshotEvery,
 	})
 	if err != nil {
 		c.t.Fatal(err)
@@ -480,4 +513,83 @@ func TestReadBarrierOnCutOffLeaderDoesNotSucceed(t *testing.T) {
 	if err == nil {
 		t.Fatal("a cut-off leader confirmed a read: it could serve stale data")
 	}
+}
+
+// newSnapshottingCluster is newCluster with snapshots every 10 entries.
+func newSnapshottingCluster(t *testing.T, size int) *cluster {
+	t.Helper()
+	c := &cluster{t: t, snapshotEvery: 10, dir: t.TempDir(),
+		hub: &hub{nodes: make(map[raft.NodeID]*Node), cut: make(map[raft.NodeID]bool)}, machines: make(map[raft.NodeID]*recorder)}
+	for index := range size {
+		c.ids = append(c.ids, raft.NodeID(index+1))
+	}
+	for _, id := range c.ids {
+		c.start(id)
+	}
+	t.Cleanup(func() {
+		for _, id := range c.ids {
+			c.stop(id)
+		}
+	})
+	return c
+}
+
+func TestLaggingFollowerCatchesUpFromASnapshot(t *testing.T) {
+	c := newSnapshottingCluster(t, 3)
+	leader := c.leader()
+	follower := raft.NodeID(1)
+	if follower == leader {
+		follower = 2
+	}
+	c.stop(follower)
+	var want []string
+	for index := range 50 {
+		data := fmt.Sprintf("cmd-%d", index)
+		if err := c.propose(leader, data); err != nil {
+			t.Fatal(err)
+		}
+		want = append(want, data)
+	}
+	if index := c.node(leader).Status().SnapshotIndex; index < 40 {
+		t.Fatalf("leader's log compacted only to %d after 50 entries with snapshots every 10", index)
+	}
+	logFile := filepath.Join(c.dir, fmt.Sprint(leader), "raft.log")
+	if info, err := os.Stat(logFile); err != nil || info.Size() > 2000 {
+		t.Fatalf("leader's Raft log is %d bytes (err %v); compaction should keep it small", info.Size(), err)
+	}
+	// The follower missed entries the leader no longer has: it must get a
+	// snapshot.
+	c.start(follower)
+	c.waitApplied(want)
+	if status := c.node(follower).Status(); status.SnapshotIndex == 0 {
+		t.Fatalf("follower caught up without a snapshot: %+v", status)
+	}
+}
+
+func TestClusterRestartsFromSnapshotsAndLogs(t *testing.T) {
+	c := newSnapshottingCluster(t, 3)
+	leader := c.leader()
+	var want []string
+	for index := range 35 {
+		data := fmt.Sprintf("cmd-%d", index)
+		if err := c.propose(leader, data); err != nil {
+			t.Fatal(err)
+		}
+		want = append(want, data)
+	}
+	c.waitApplied(want)
+	for _, id := range c.ids {
+		c.stop(id)
+	}
+	// The recorders keep nothing on disk: they come back from the snapshot
+	// file plus the entries after it.
+	for _, id := range c.ids {
+		c.start(id)
+	}
+	c.waitApplied(want)
+	leader = c.leader()
+	if err := c.propose(leader, "after"); err != nil {
+		t.Fatal(err)
+	}
+	c.waitApplied(append(want, "after"))
 }

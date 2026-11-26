@@ -262,17 +262,20 @@ func (c *commitLog) check(nw *network) error {
 		}
 	}
 	for _, id := range nw.leaders() {
-		log := nw.nodes[id].entries()
-		term := nw.nodes[id].Status().Term
+		leader := nw.nodes[id]
+		term := leader.Status().Term
 		for index, want := range c.byIndex {
 			if term <= c.seenInTerm[index] {
 				continue
 			}
-			if index > uint64(len(log)) {
+			if index <= leader.snapIndex {
+				continue // compacted: the leader applied it, so it holds it in its snapshot
+			}
+			if index > leader.lastIndex() {
 				return fmt.Errorf("Leader Completeness violated: leader %d (term %d) lacks entry %d committed by term %d",
 					id, term, index, c.seenInTerm[index])
 			}
-			if got := log[index-1]; got.Term != want.Term || !bytes.Equal(got.Data, want.Data) {
+			if got := leader.log[index-leader.snapIndex-1]; got.Term != want.Term || !bytes.Equal(got.Data, want.Data) {
 				return fmt.Errorf("Leader Completeness violated: leader %d has %+v at committed index %d, want %+v",
 					id, got, index, want)
 			}

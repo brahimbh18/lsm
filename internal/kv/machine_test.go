@@ -1,10 +1,12 @@
 package kv
 
 import (
+	"archive/tar"
 	"bytes"
 	"context"
 	"fmt"
 	"net"
+	"os"
 	"path/filepath"
 	"reflect"
 	"sync"
@@ -17,13 +19,13 @@ import (
 	"lsm/internal/transport"
 )
 
-func openDB(t *testing.T, dir string) *engine.DB {
+func openMachine(t *testing.T, dir string) *Machine {
 	t.Helper()
-	db, err := engine.Open(engine.Options{DataDir: dir, SyncPolicy: engine.SyncPolicyNever})
+	machine, err := Open(dir, engine.Options{SyncPolicy: engine.SyncPolicyNever})
 	if err != nil {
 		t.Fatal(err)
 	}
-	return db
+	return machine
 }
 
 func put(key, value string) Command {
@@ -49,12 +51,8 @@ func TestCommandRoundTrip(t *testing.T) {
 }
 
 func TestApplyWritesCommandsAndAppliedIndexTogether(t *testing.T) {
-	db := openDB(t, t.TempDir())
-	defer db.Close()
-	machine, err := New(db)
-	if err != nil {
-		t.Fatal(err)
-	}
+	machine := openMachine(t, t.TempDir())
+	defer machine.Close()
 	entries := []raft.Entry{
 		{Index: 1, Term: 1, Type: raft.EntryNoop},
 		{Index: 2, Term: 1, Data: put("a", "1").Encode()},
@@ -75,9 +73,8 @@ func TestApplyWritesCommandsAndAppliedIndexTogether(t *testing.T) {
 }
 
 func TestMalformedCommandIsSkippedButCountsAsApplied(t *testing.T) {
-	db := openDB(t, t.TempDir())
-	defer db.Close()
-	machine, _ := New(db)
+	machine := openMachine(t, t.TempDir())
+	defer machine.Close()
 	if err := machine.Apply([]raft.Entry{{Index: 1, Term: 1, Data: []byte{0xff}}}); err != nil {
 		t.Fatal(err)
 	}
@@ -87,16 +84,14 @@ func TestMalformedCommandIsSkippedButCountsAsApplied(t *testing.T) {
 }
 
 func TestCommandsCannotTouchReservedKeys(t *testing.T) {
-	db := openDB(t, t.TempDir())
-	defer db.Close()
-	machine, _ := New(db)
+	machine := openMachine(t, t.TempDir())
+	defer machine.Close()
 	evil := put(ReservedPrefix+"applied", "\xff\xff\xff\xff\xff\xff\xff\xff")
 	if err := machine.Apply([]raft.Entry{{Index: 1, Term: 1, Data: evil.Encode()}}); err != nil {
 		t.Fatal(err)
 	}
-	reopened, err := New(db)
-	if err != nil || reopened.Applied() != 1 {
-		t.Fatalf("applied index after a command on a reserved key = %d, %v; want 1", reopened.Applied(), err)
+	if machine.Applied() != 1 {
+		t.Fatalf("applied index after a command on a reserved key = %d; want 1", machine.Applied())
 	}
 	if _, _, err := machine.Get([]byte(ReservedPrefix + "applied")); err != ErrReservedKey {
 		t.Fatalf("Get on a reserved key: err = %v, want %v", err, ErrReservedKey)
@@ -105,23 +100,20 @@ func TestCommandsCannotTouchReservedKeys(t *testing.T) {
 
 func TestAppliedIndexSurvivesReopen(t *testing.T) {
 	dir := t.TempDir()
-	db := openDB(t, dir)
-	machine, _ := New(db)
+	machine := openMachine(t, dir)
 	machine.Apply([]raft.Entry{{Index: 1, Term: 1, Type: raft.EntryNoop}, {Index: 2, Term: 1, Data: put("k", "v").Encode()}})
-	db.Close()
+	machine.Close()
 
-	db = openDB(t, dir)
-	defer db.Close()
-	machine, err := New(db)
-	if err != nil || machine.Applied() != 2 {
-		t.Fatalf("applied after reopen = %d, %v; want 2", machine.Applied(), err)
+	machine = openMachine(t, dir)
+	defer machine.Close()
+	if machine.Applied() != 2 {
+		t.Fatalf("applied after reopen = %d; want 2", machine.Applied())
 	}
 }
 
 func TestWaitApplied(t *testing.T) {
-	db := openDB(t, t.TempDir())
-	defer db.Close()
-	machine, _ := New(db)
+	machine := openMachine(t, t.TempDir())
+	defer machine.Close()
 	done := make(chan struct{})
 	reached := make(chan bool, 1)
 	go func() { reached <- machine.WaitApplied(2, done) }()
@@ -150,7 +142,6 @@ func TestReplicatedKVCluster(t *testing.T) {
 	}
 	type member struct {
 		node      *raftnode.Node
-		db        *engine.DB
 		machine   *Machine
 		transport *transport.Transport
 	}
@@ -164,11 +155,7 @@ func TestReplicatedKVCluster(t *testing.T) {
 				peers[other] = addr
 			}
 		}
-		db := openDB(t, filepath.Join(dir, fmt.Sprint(id), "db"))
-		machine, err := New(db)
-		if err != nil {
-			t.Fatal(err)
-		}
+		machine := openMachine(t, filepath.Join(dir, fmt.Sprint(id), "db"))
 		tr, err := transport.Start(transport.Config{ListenAddr: addrs[id], Peers: peers, Logf: func(string, ...any) {},
 			Handler: func(_ uint64, m raft.Message) {
 				mu.Lock()
@@ -187,7 +174,7 @@ func TestReplicatedKVCluster(t *testing.T) {
 			t.Fatal(err)
 		}
 		mu.Lock()
-		members[id] = &member{node: node, db: db, machine: machine, transport: tr}
+		members[id] = &member{node: node, machine: machine, transport: tr}
 		mu.Unlock()
 	}
 	stop := func(id raft.NodeID) {
@@ -197,7 +184,7 @@ func TestReplicatedKVCluster(t *testing.T) {
 		mu.Unlock()
 		m.node.Stop()
 		m.transport.Close()
-		m.db.Close()
+		m.machine.Close()
 	}
 	for _, id := range ids {
 		start(id)
@@ -284,4 +271,67 @@ func TestReplicatedKVCluster(t *testing.T) {
 	}
 	propose(put("after-restart", "x"))
 	waitAll()
+}
+
+func TestSnapshotRestoresIntoAnotherMachine(t *testing.T) {
+	source := openMachine(t, t.TempDir())
+	defer source.Close()
+	var entries []raft.Entry
+	for index := range 50 {
+		entries = append(entries, raft.Entry{Index: uint64(index + 1), Term: 1, Data: put(fmt.Sprint("k", index), fmt.Sprint("v", index)).Encode()})
+	}
+	source.Apply(entries)
+	data, index, err := source.Snapshot()
+	if err != nil || index != 50 {
+		t.Fatalf("Snapshot = %d bytes, index %d, %v; want index 50", len(data), index, err)
+	}
+
+	target := openMachine(t, filepath.Join(t.TempDir(), "db"))
+	defer target.Close()
+	target.Apply([]raft.Entry{{Index: 1, Term: 1, Data: put("old", "gone").Encode()}})
+	if err := target.Restore(data); err != nil {
+		t.Fatal(err)
+	}
+	if target.Applied() != 50 {
+		t.Fatalf("Applied after Restore = %d, want 50", target.Applied())
+	}
+	if _, ok, _ := target.Get([]byte("old")); ok {
+		t.Fatal("data from before the restore survived it")
+	}
+	for index := range 50 {
+		if value, ok, _ := target.Get(fmt.Appendf(nil, "k%d", index)); !ok || string(value) != fmt.Sprint("v", index) {
+			t.Fatalf("Get(k%d) after Restore = %q, %v", index, value, ok)
+		}
+	}
+	// The restored machine keeps working.
+	if err := target.Apply([]raft.Entry{{Index: 51, Term: 2, Data: put("new", "x").Encode()}}); err != nil || target.Applied() != 51 {
+		t.Fatalf("Apply after Restore: %v, applied %d", err, target.Applied())
+	}
+}
+
+func TestOpenDiscardsAHalfRestoredDatabase(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "db")
+	machine := openMachine(t, dir)
+	machine.Apply([]raft.Entry{{Index: 1, Term: 1, Data: put("k", "v").Encode()}})
+	machine.Close()
+	// A crash in the middle of Restore leaves the marker behind.
+	if err := os.WriteFile(dir+".restoring", nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	machine = openMachine(t, dir)
+	defer machine.Close()
+	if machine.Applied() != 0 {
+		t.Fatalf("Applied = %d after a crashed restore, want 0 (the runtime restores from its snapshot file)", machine.Applied())
+	}
+}
+
+func TestRestoreRejectsPathsOutsideTheDatabase(t *testing.T) {
+	var buf bytes.Buffer
+	writer := tar.NewWriter(&buf)
+	writer.WriteHeader(&tar.Header{Name: "../escape", Mode: 0o644, Size: 1, Typeflag: tar.TypeReg})
+	writer.Write([]byte("x"))
+	writer.Close()
+	if err := untar(buf.Bytes(), t.TempDir()); err == nil {
+		t.Fatal("untar accepted a path outside the target directory")
+	}
 }

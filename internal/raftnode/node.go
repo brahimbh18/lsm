@@ -60,8 +60,15 @@ type Transport interface {
 // but still count them as applied.
 type StateMachine interface {
 	Apply(entries []raft.Entry) error
-	// Applied is the index of the last entry applied, read once at start.
+	// Applied is the index of the last entry applied.
 	Applied() uint64
+	// Snapshot returns the state machine's whole state and the index it
+	// covers (its Applied index). Everything in it must be durable before it
+	// returns: the Raft log drops the entries it replaces.
+	Snapshot() (data []byte, index uint64, err error)
+	// Restore replaces the whole state with a snapshot's data; afterwards
+	// Applied is the snapshot's index.
+	Restore(data []byte) error
 }
 
 // Defaults for Config.
@@ -69,6 +76,9 @@ const (
 	DefaultTickInterval  = 100 * time.Millisecond
 	DefaultElectionTick  = 10 // election timeout 1–2 s with the default tick
 	DefaultHeartbeatTick = 1
+	// DefaultSnapshotEvery is how many applied entries trigger a snapshot
+	// and log compaction.
+	DefaultSnapshotEvery = 10000
 	inboxSize            = 4096
 )
 
@@ -84,6 +94,9 @@ type Config struct {
 	HeartbeatTick int
 	Transport     Transport
 	StateMachine  StateMachine
+	// SnapshotEvery is how many entries may be applied after the last
+	// snapshot before the next one (default DefaultSnapshotEvery).
+	SnapshotEvery uint64
 }
 
 // Node is a running Raft node.
@@ -93,6 +106,11 @@ type Node struct {
 	transport Transport
 	machine   StateMachine
 	tick      time.Duration
+	dir       string
+	// snapshot is the latest snapshot (with data), sent to followers that
+	// need entries the log no longer has.
+	snapshot      raft.Snapshot
+	snapshotEvery uint64
 
 	inbox     chan raft.Message
 	proposals chan proposal
@@ -152,8 +170,25 @@ func Start(cfg Config) (*Node, error) {
 	if cfg.HeartbeatTick == 0 {
 		cfg.HeartbeatTick = DefaultHeartbeatTick
 	}
+	if cfg.SnapshotEvery == 0 {
+		cfg.SnapshotEvery = DefaultSnapshotEvery
+	}
 	store, state, err := raftstore.Open(cfg.Dir)
 	if err != nil {
+		return nil, err
+	}
+	snapshot, err := readSnapshot(cfg.Dir)
+	if err == nil && snapshot.Index < state.Snapshot.Index {
+		err = fmt.Errorf("raftnode: snapshot file at %d is older than the log's compaction point %d",
+			snapshot.Index, state.Snapshot.Index)
+	}
+	// A state machine behind the snapshot file (it crashed while restoring,
+	// or lost unsynced writes) is restored from the file first.
+	if err == nil && cfg.StateMachine.Applied() < snapshot.Index {
+		err = cfg.StateMachine.Restore(snapshot.Data)
+	}
+	if err != nil {
+		_ = store.Close()
 		return nil, err
 	}
 	core, err := raft.New(raft.Config{
@@ -161,8 +196,8 @@ func Start(cfg Config) (*Node, error) {
 		ElectionTick: cfg.ElectionTick, HeartbeatTick: cfg.HeartbeatTick,
 		// Seed from the clock: identical seeds on every node would give
 		// identical election timeouts and endless split votes.
-		Rand:      newRand(cfg.ID),
-		HardState: state.HardState, Entries: state.Entries,
+		Rand:     newRand(cfg.ID),
+		Snapshot: state.Snapshot, HardState: state.HardState, Entries: state.Entries,
 		Applied: cfg.StateMachine.Applied(),
 	})
 	if err != nil {
@@ -171,7 +206,7 @@ func Start(cfg Config) (*Node, error) {
 	}
 	n := &Node{
 		raft: core, store: store, transport: cfg.Transport, machine: cfg.StateMachine,
-		tick:        cfg.TickInterval,
+		tick: cfg.TickInterval, dir: cfg.Dir, snapshot: snapshot, snapshotEvery: cfg.SnapshotEvery,
 		inbox:       make(chan raft.Message, inboxSize),
 		proposals:   make(chan proposal),
 		reads:       make(chan chan error),
@@ -339,11 +374,31 @@ func (n *Node) propose(p proposal) {
 func (n *Node) handleReady() error {
 	for n.raft.HasReady() {
 		rd := n.raft.Ready()
+		if rd.Snapshot != nil {
+			// Keep the snapshot before the log forgets what it replaces.
+			if err := writeSnapshot(n.dir, *rd.Snapshot); err != nil {
+				return fmt.Errorf("raftnode: save snapshot: %w", err)
+			}
+			n.snapshot = *rd.Snapshot
+		}
 		if err := n.store.Save(rd); err != nil {
 			return fmt.Errorf("raftnode: save: %w", err)
 		}
+		for index, m := range rd.Messages {
+			if m.Type == raft.MsgSnapshot {
+				// The core sends only the position; attach the data.
+				snapshot := n.snapshot
+				rd.Messages[index].Snapshot = &snapshot
+			}
+		}
 		if len(rd.Messages) > 0 {
 			n.transport.Send(rd.Messages)
+		}
+		if rd.Snapshot != nil {
+			if err := n.machine.Restore(rd.Snapshot.Data); err != nil {
+				return fmt.Errorf("raftnode: restore snapshot: %w", err)
+			}
+			n.applied = rd.Snapshot.Index
 		}
 		if len(rd.CommittedEntries) > 0 {
 			if err := n.machine.Apply(rd.CommittedEntries); err != nil {
@@ -365,7 +420,33 @@ func (n *Node) handleReady() error {
 			n.readyReads = append(n.readyReads, confirmedRead{index: state.Index, done: done})
 		}
 		n.releaseReads()
+		if err := n.maybeSnapshot(); err != nil {
+			return err
+		}
 	}
+	return nil
+}
+
+// maybeSnapshot takes a snapshot and compacts the log once enough entries
+// have been applied since the last one. The snapshot file is written before
+// the next Ready lets the log drop the entries.
+func (n *Node) maybeSnapshot() error {
+	if n.applied < n.raft.Status().SnapshotIndex+n.snapshotEvery {
+		return nil
+	}
+	data, index, err := n.machine.Snapshot()
+	if err != nil {
+		return fmt.Errorf("raftnode: take snapshot: %w", err)
+	}
+	position, err := n.raft.Compact(index)
+	if err != nil {
+		return err
+	}
+	snapshot := raft.Snapshot{Index: position.Index, Term: position.Term, Data: data}
+	if err := writeSnapshot(n.dir, snapshot); err != nil {
+		return fmt.Errorf("raftnode: save snapshot: %w", err)
+	}
+	n.snapshot = snapshot
 	return nil
 }
 

@@ -23,8 +23,12 @@ const (
 	// MsgAppendEntries is sent by the leader to replicate log entries. With
 	// no entries it is also the heartbeat: "I am the leader of this term".
 	MsgAppendEntries
-	// MsgAppendEntriesResponse answers MsgAppendEntries.
+	// MsgAppendEntriesResponse answers MsgAppendEntries and MsgSnapshot.
 	MsgAppendEntriesResponse
+	// MsgSnapshot is sent by the leader to a follower that needs entries the
+	// leader has already compacted away: it carries the state machine's
+	// snapshot instead (InstallSnapshot in the paper).
+	MsgSnapshot
 )
 
 func (t MessageType) String() string {
@@ -37,6 +41,8 @@ func (t MessageType) String() string {
 		return "AppendEntries"
 	case MsgAppendEntriesResponse:
 		return "AppendEntriesResponse"
+	case MsgSnapshot:
+		return "Snapshot"
 	default:
 		return fmt.Sprintf("MessageType(%d)", int(t))
 	}
@@ -61,6 +67,16 @@ type Entry struct {
 	Term  uint64
 	Index uint64
 	Type  EntryType
+	Data  []byte
+}
+
+// Snapshot describes the state machine as of Index: everything up to and
+// including entry Index (of term Term) is applied in it. Data is the
+// encoded state machine; it is empty where only the position matters (the
+// core keeps no snapshot data; the runtime attaches it when sending).
+type Snapshot struct {
+	Index uint64
+	Term  uint64
 	Data  []byte
 }
 
@@ -91,6 +107,8 @@ type Message struct {
 	Entries []Entry
 	// Commit, in a MsgAppendEntries, is the leader's commit index.
 	Commit uint64
+	// Snapshot, in a MsgSnapshot, is the snapshot to install.
+	Snapshot *Snapshot
 	// ReadSeq, in a MsgAppendEntries, is the leader's latest read round
 	// (see Raft.ReadIndex); a MsgAppendEntriesResponse echoes it. A majority
 	// echoing a round proves the sender was still leader when it began.
@@ -119,6 +137,9 @@ func (m Message) String() string {
 	case MsgAppendEntries:
 		return fmt.Sprintf("%s %d→%d term=%d prev=(%d,%d) entries=%d commit=%d",
 			m.Type, m.From, m.To, m.Term, m.PrevLogIndex, m.PrevLogTerm, len(m.Entries), m.Commit)
+	case MsgSnapshot:
+		return fmt.Sprintf("%s %d→%d term=%d snapshot=(%d,%d) bytes=%d", m.Type, m.From, m.To, m.Term,
+			m.Snapshot.Index, m.Snapshot.Term, len(m.Snapshot.Data))
 	case MsgAppendEntriesResponse:
 		if m.Success {
 			return fmt.Sprintf("%s %d→%d term=%d success match=%d", m.Type, m.From, m.To, m.Term, m.MatchIndex)

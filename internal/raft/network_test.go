@@ -5,14 +5,21 @@ import (
 	"maps"
 	"math/rand"
 	"slices"
+	"strings"
 	"testing"
 )
 
 // memoryStorage is a simulated disk for one node: what it saved from each
 // Ready, following the rules on Ready. It survives the node's crashes.
+// snapshot is the compaction point with the state machine's data at it;
+// entries are the entries after it.
 type memoryStorage struct {
+	snapshot  Snapshot
 	hardState HardState
 	entries   []Entry
+	// pendingData is the state machine snapshot taken just before Compact,
+	// saved when Ready reports the compaction (like the runtime's file).
+	pendingData []byte
 }
 
 // save stores a Ready's state. It reports an error when Ready asks to save
@@ -21,15 +28,42 @@ func (s *memoryStorage) save(rd Ready) error {
 	if rd.HardStateChanged {
 		s.hardState = rd.HardState
 	}
+	if rd.Snapshot != nil {
+		s.snapshot = *rd.Snapshot
+		s.entries = slices.Clone(rd.Entries)
+		return nil
+	}
+	if rd.Compacted != nil {
+		drop := rd.Compacted.Index - s.snapshot.Index
+		if drop > uint64(len(s.entries)) {
+			return fmt.Errorf("compaction to %d past the %d saved entries", rd.Compacted.Index, len(s.entries))
+		}
+		s.entries = slices.Clone(s.entries[drop:])
+		s.snapshot = Snapshot{Index: rd.Compacted.Index, Term: rd.Compacted.Term, Data: s.pendingData}
+	}
 	if len(rd.Entries) > 0 {
 		first := rd.Entries[0].Index
-		if first > uint64(len(s.entries))+1 {
-			return fmt.Errorf("asked to save entries from %d, but storage holds only %d: entries %d..%d were never saved",
-				first, len(s.entries), len(s.entries)+1, first-1)
+		saved := s.snapshot.Index + uint64(len(s.entries))
+		if first > saved+1 || first <= s.snapshot.Index {
+			return fmt.Errorf("asked to save entries from %d, but storage holds %d..%d",
+				first, s.snapshot.Index+1, saved)
 		}
-		s.entries = append(s.entries[:first-1], rd.Entries...)
+		s.entries = append(s.entries[:first-1-s.snapshot.Index], rd.Entries...)
 	}
 	return nil
+}
+
+// encodeMachine and decodeMachine are the simulated state machine's
+// snapshot format: the data of every applied normal entry, in order.
+func encodeMachine(machine []string) []byte {
+	return []byte(strings.Join(machine, "\n"))
+}
+
+func decodeMachine(data []byte) []string {
+	if len(data) == 0 {
+		return nil
+	}
+	return strings.Split(string(data), "\n")
 }
 
 // network is a simulated cluster for tests. It runs every node in the test's
@@ -52,11 +86,16 @@ type network struct {
 	// rebuilt by applying the log again).
 	applied     map[NodeID][]Entry
 	appliedNext map[NodeID]uint64
+	// machines is each node's simulated state machine: the data of every
+	// normal entry it applied, in order (restored from snapshots).
+	machines map[NodeID][]string
 
 	// inflight holds sent messages that have not been delivered yet.
 	inflight []Message
 	// blocked[from][to] drops every message from one node to another.
 	blocked map[NodeID]map[NodeID]bool
+	// sent counts every message sent, by type.
+	sent map[MessageType]int
 	// readStates collects ReadStates handed out by Ready (see round2).
 	readStates []ReadState
 	// dropRate is the chance that any message is lost.
@@ -77,6 +116,7 @@ func newNetwork(t *testing.T, size int, seed int64) *network {
 		blocked: make(map[NodeID]map[NodeID]bool),
 		storage: make(map[NodeID]*memoryStorage), down: make(map[NodeID]bool),
 		applied: make(map[NodeID][]Entry), appliedNext: make(map[NodeID]uint64),
+		machines: make(map[NodeID][]string), sent: make(map[MessageType]int),
 	}
 	for _, id := range ids {
 		nw.storage[id] = &memoryStorage{}
@@ -92,14 +132,34 @@ func (nw *network) start(id NodeID) {
 	node, err := New(Config{
 		ID: id, Peers: nw.ids, ElectionTick: 10, HeartbeatTick: 1,
 		Rand:      rand.New(rand.NewSource(nw.rand.Int63())),
+		Snapshot:  Snapshot{Index: storage.snapshot.Index, Term: storage.snapshot.Term},
 		HardState: storage.hardState, Entries: slices.Clone(storage.entries),
+		Applied: storage.snapshot.Index,
 	})
 	if err != nil {
 		nw.t.Fatal(err)
 	}
 	nw.nodes[id] = node
 	nw.down[id] = false
-	nw.appliedNext[id] = 1
+	// The state machine restarts from the saved snapshot; Raft hands out
+	// the entries after it again.
+	nw.machines[id] = decodeMachine(storage.snapshot.Data)
+	nw.appliedNext[id] = storage.snapshot.Index + 1
+}
+
+// compact snapshots node id's state machine at its applied index and
+// compacts its log there.
+func (nw *network) compact(id NodeID) {
+	nw.t.Helper()
+	node := nw.nodes[id]
+	applied := node.Status().Applied
+	if applied <= node.Status().SnapshotIndex {
+		return
+	}
+	nw.storage[id].pendingData = encodeMachine(nw.machines[id])
+	if _, err := node.Compact(applied); err != nil {
+		nw.t.Fatal(err)
+	}
 }
 
 // crash stops node id: its memory is lost, messages to it are dropped, and
@@ -170,12 +230,27 @@ func (nw *network) collect() {
 		if err := nw.storage[id].save(rd); err != nil {
 			nw.t.Fatalf("node %d: %v", id, err)
 		}
-		nw.inflight = append(nw.inflight, rd.Messages...)
+		for _, m := range rd.Messages {
+			nw.sent[m.Type]++
+			if m.Type == MsgSnapshot {
+				// Attach the saved snapshot's data, as the runtime does.
+				saved := nw.storage[id].snapshot
+				m.Snapshot = &Snapshot{Index: saved.Index, Term: saved.Term, Data: saved.Data}
+			}
+			nw.inflight = append(nw.inflight, m)
+		}
+		if rd.Snapshot != nil {
+			nw.machines[id] = decodeMachine(rd.Snapshot.Data)
+			nw.appliedNext[id] = rd.Snapshot.Index + 1
+		}
 		for _, entry := range rd.CommittedEntries {
 			if entry.Index != nw.appliedNext[id] {
 				nw.t.Fatalf("node %d handed out entry %d, want %d: committed entries out of order", id, entry.Index, nw.appliedNext[id])
 			}
 			nw.appliedNext[id]++
+			if entry.Type == EntryNormal {
+				nw.machines[id] = append(nw.machines[id], string(entry.Data))
+			}
 		}
 		nw.applied[id] = append(nw.applied[id], rd.CommittedEntries...)
 		nw.readStates = append(nw.readStates, rd.ReadStates...)

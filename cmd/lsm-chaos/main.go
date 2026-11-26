@@ -32,6 +32,7 @@ func main() {
 	dir := flag.String("dir", "", "data directory (default: a new temporary one)")
 	basePort := flag.Int("port", 27000, "first port; node i uses port+i (raft) and port+100+i (clients)")
 	seed := flag.Int64("seed", time.Now().UnixNano(), "random seed")
+	snapshotEvery := flag.Int("snapshot-every", 500, "passed to lsm-node: small values exercise snapshots constantly")
 	flag.Parse()
 
 	if *dir == "" {
@@ -45,7 +46,7 @@ func main() {
 	random := rand.New(rand.NewSource(*seed))
 	log.Printf("chaos: %d nodes, %v, %d writers, seed %d, data in %s", *size, *duration, *writers, *seed, *dir)
 
-	c := &chaosCluster{binary: *binary, dir: *dir, size: *size, procs: map[int]*exec.Cmd{}}
+	c := &chaosCluster{binary: *binary, dir: *dir, size: *size, procs: map[int]*exec.Cmd{}, snapshotEvery: *snapshotEvery}
 	var raftList, clientList []string
 	for i := 1; i <= *size; i++ {
 		raftList = append(raftList, fmt.Sprintf("%d=127.0.0.1:%d", i, *basePort+i))
@@ -144,6 +145,7 @@ type chaosCluster struct {
 	size                 int
 	raftList, clientList string
 	clientAddrs          []string
+	snapshotEvery        int
 	mu                   sync.Mutex
 	procs                map[int]*exec.Cmd
 }
@@ -154,7 +156,8 @@ func (c *chaosCluster) start(i int) {
 		log.Fatal(err)
 	}
 	cmd := exec.Command(c.binary, "--id", fmt.Sprint(i), "--raft", c.raftList, "--clients", c.clientList,
-		"--data-dir", filepath.Join(c.dir, fmt.Sprintf("node%d", i)), "--tick", "20ms")
+		"--data-dir", filepath.Join(c.dir, fmt.Sprintf("node%d", i)), "--tick", "20ms",
+		"--snapshot-every", fmt.Sprint(c.snapshotEvery))
 	cmd.Stdout, cmd.Stderr = logFile, logFile
 	if err := cmd.Start(); err != nil {
 		log.Fatalf("start node %d: %v", i, err)

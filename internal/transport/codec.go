@@ -17,7 +17,8 @@ var errShort = errors.New("transport: message too short")
 //	lastLogIndex u64 | lastLogTerm u64 | flags u8 (1 granted, 2 success) |
 //	prevLogIndex u64 | prevLogTerm u64 | commit u64 | matchIndex u64 |
 //	conflictTerm u64 | conflictIndex u64 | readSeq u64 |
-//	entry count u32 | entries (index u64, term u64, type u8, data length u32, data)
+//	entry count u32 | entries (index u64, term u64, type u8, data length u32, data) |
+//	snapshot present u8 | if 1: index u64, term u64, data length u32, data
 //
 // All integers are big-endian.
 func encodeMessage(dst []byte, group uint64, m raft.Message) []byte {
@@ -46,7 +47,14 @@ func encodeMessage(dst []byte, group uint64, m raft.Message) []byte {
 		dst = be.AppendUint32(dst, uint32(len(entry.Data)))
 		dst = append(dst, entry.Data...)
 	}
-	return dst
+	if m.Snapshot == nil {
+		return append(dst, 0)
+	}
+	dst = append(dst, 1)
+	dst = be.AppendUint64(dst, m.Snapshot.Index)
+	dst = be.AppendUint64(dst, m.Snapshot.Term)
+	dst = be.AppendUint32(dst, uint32(len(m.Snapshot.Data)))
+	return append(dst, m.Snapshot.Data...)
 }
 
 // decoder reads fields from a payload, remembering the first error.
@@ -104,6 +112,10 @@ func decodeMessage(payload []byte) (uint64, raft.Message, error) {
 			break
 		}
 		m.Entries = append(m.Entries, entry)
+	}
+	if d.u8() == 1 {
+		m.Snapshot = &raft.Snapshot{Index: d.u64(), Term: d.u64()}
+		m.Snapshot.Data = d.bytes(len(payload))
 	}
 	if d.err != nil {
 		return 0, raft.Message{}, d.err

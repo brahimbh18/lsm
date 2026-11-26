@@ -25,12 +25,13 @@ func freeAddr(t *testing.T) string {
 }
 
 type testCluster struct {
-	t           *testing.T
-	ids         []raft.NodeID
-	raftAddrs   map[raft.NodeID]string
-	clientAddrs map[raft.NodeID]string
-	dir         string
-	nodes       map[raft.NodeID]*Node
+	t             *testing.T
+	ids           []raft.NodeID
+	raftAddrs     map[raft.NodeID]string
+	clientAddrs   map[raft.NodeID]string
+	dir           string
+	nodes         map[raft.NodeID]*Node
+	snapshotEvery uint64
 }
 
 func newTestCluster(t *testing.T, size int) *testCluster {
@@ -58,7 +59,7 @@ func (c *testCluster) start(id raft.NodeID) {
 	node, err := Start(Config{ID: id, RaftAddrs: c.raftAddrs, ClientAddrs: c.clientAddrs,
 		RaftListen: c.raftAddrs[id], ClientListen: c.clientAddrs[id],
 		DataDir: filepath.Join(c.dir, fmt.Sprint(id)), TickInterval: 5 * time.Millisecond,
-		Logf: func(string, ...any) {}})
+		SnapshotEvery: c.snapshotEvery, Logf: func(string, ...any) {}})
 	if err != nil {
 		c.t.Fatal(err)
 	}
@@ -246,5 +247,51 @@ func TestFourNodeClusterToleratesOneFailure(t *testing.T) {
 	}
 	if reply := doFollowingRedirects(t, c.clientAddrs[alive], "SET", "k", "with 3 of 4"); reply != "+OK" {
 		t.Fatalf("SET with 3 of 4 nodes = %q", reply)
+	}
+}
+
+func TestLaggingNodeCatchesUpFromASnapshotOverRESP(t *testing.T) {
+	c := &testCluster{t: t, raftAddrs: map[raft.NodeID]string{}, clientAddrs: map[raft.NodeID]string{},
+		dir: t.TempDir(), nodes: map[raft.NodeID]*Node{}, snapshotEvery: 20}
+	for id := raft.NodeID(1); id <= 3; id++ {
+		c.ids = append(c.ids, id)
+		c.raftAddrs[id], c.clientAddrs[id] = freeAddr(t), freeAddr(t)
+	}
+	for _, id := range c.ids {
+		c.start(id)
+	}
+	t.Cleanup(func() {
+		for id := range c.nodes {
+			c.stop(id)
+		}
+	})
+	leader := c.leader()
+	lagging := raft.NodeID(1)
+	if lagging == leader {
+		lagging = 2
+	}
+	c.stop(lagging)
+	for index := range 100 {
+		if reply := doFollowingRedirects(t, c.clientAddrs[leader], "SET", fmt.Sprint("k", index), fmt.Sprint("v", index)); reply != "+OK" {
+			t.Fatalf("SET = %q", reply)
+		}
+	}
+	c.start(lagging)
+	deadline := time.Now().Add(5 * time.Second)
+	for c.nodes[lagging].Raft().Status().Applied < c.nodes[leader].Raft().Status().Commit {
+		if time.Now().After(deadline) {
+			t.Fatalf("lagging node did not catch up: %+v", c.nodes[lagging].Raft().Status())
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if c.nodes[lagging].Raft().Status().SnapshotIndex == 0 {
+		t.Fatal("lagging node caught up without a snapshot")
+	}
+	// Its own engine holds every write, restored from the snapshot.
+	for index := range 100 {
+		value, ok, err := c.nodes[lagging].machine.Get(fmt.Appendf(nil, "k%d", index))
+		if err != nil || !ok || string(value) != fmt.Sprint("v", index) {
+			t.Fatalf("caught-up node: Get(k%d) = %q, %v, %v", index, value, ok, err)
+		}
 	}
 }

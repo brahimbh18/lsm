@@ -10,11 +10,15 @@
 //	                       data length (uint32) | data
 //	            The log is replaced from the first entry's index on.
 //	type 2    = hardstate: term (uint64) | vote (uint64) | commit (uint64)
+//	type 3    = snapshot:  index (uint64) | term (uint64)
+//	            The log was compacted up to index; entries after it follow.
 //
 // Opening the file replays every record in order. A torn last record (from a
 // crash in the middle of a write) is cut off; a damaged record followed by
-// more data is reported as corruption. Old records are never rewritten, so
-// the file only grows; snapshots (a later step) will let it be compacted.
+// more data is reported as corruption. Normal saves append records; a
+// compaction or an installed snapshot rewrites the whole file (write a new
+// file, fsync, rename over the old one, fsync the directory), so the file
+// holds only what is still needed.
 package raftstore
 
 import (
@@ -40,6 +44,7 @@ const (
 	recordHeaderSize = 8 // length + crc
 	typeEntries      = 1
 	typeHardState    = 2
+	typeSnapshot     = 3
 	// maxRecordSize guards against allocating a huge buffer for a damaged
 	// length field.
 	maxRecordSize = 256 << 20
@@ -48,7 +53,10 @@ const (
 var crcTable = crc32.MakeTable(crc32.Castagnoli)
 
 // State is what a node saved before it stopped: pass it to raft.Config.
+// Snapshot is the compaction point (no data: the state machine's snapshot
+// data is kept by the caller); Entries are the entries after it.
 type State struct {
+	Snapshot  raft.Snapshot
 	HardState raft.HardState
 	Entries   []raft.Entry
 }
@@ -56,8 +64,9 @@ type State struct {
 // Store is an open state file. It is not safe for concurrent use: the
 // node's single driving loop calls Save.
 type Store struct {
-	file    *os.File
-	entries uint64 // how many entries the saved log holds
+	dir   string
+	file  *os.File
+	state State // what the file holds, kept to rewrite it after compaction
 }
 
 // Open opens (or creates) the state file in dir and returns the saved state.
@@ -99,13 +108,21 @@ func Open(dir string) (*Store, State, error) {
 		_ = file.Close()
 		return nil, State{}, err
 	}
-	return &Store{file: file, entries: uint64(len(state.Entries))}, state, nil
+	return &Store{dir: dir, file: file, state: cloneState(state)}, state, nil
+}
+
+func cloneState(state State) State {
+	state.Entries = append([]raft.Entry(nil), state.Entries...)
+	return state
 }
 
 // Save stores what rd asks to save and makes it durable (fsync) before
 // returning. The caller must call it before sending rd.Messages.
 func (s *Store) Save(rd raft.Ready) error {
-	buf, entries, err := s.encode(rd)
+	if rd.Snapshot != nil || rd.Compacted != nil {
+		return s.rewrite(rd)
+	}
+	buf, next, err := s.encode(rd)
 	if err != nil || len(buf) == 0 {
 		return err
 	}
@@ -115,29 +132,99 @@ func (s *Store) Save(rd raft.Ready) error {
 	if err := s.file.Sync(); err != nil {
 		return err
 	}
-	s.entries = entries
+	s.state = next
 	return nil
 }
 
-// encode returns the records Save writes for rd, and how many entries the
-// saved log will hold afterwards.
-func (s *Store) encode(rd raft.Ready) ([]byte, uint64, error) {
+// encode returns the records Save appends for rd, and the state the file
+// holds afterwards.
+func (s *Store) encode(rd raft.Ready) ([]byte, State, error) {
 	var buf []byte
-	entries := s.entries
+	next := s.state
 	// Entries before the HardState: if a crash tears the write, a saved
 	// commit index never points past saved entries.
 	if len(rd.Entries) > 0 {
-		first := rd.Entries[0].Index
-		if first > entries+1 {
-			return nil, 0, fmt.Errorf("raftstore: entries from %d would leave a gap after %d saved entries", first, entries)
+		var err error
+		if next.Entries, err = replaceFrom(next.Snapshot.Index, next.Entries, rd.Entries); err != nil {
+			return nil, State{}, err
 		}
 		buf = appendRecord(buf, typeEntries, encodeEntries(rd.Entries))
-		entries = first - 1 + uint64(len(rd.Entries))
 	}
 	if rd.HardStateChanged {
+		next.HardState = rd.HardState
 		buf = appendRecord(buf, typeHardState, encodeHardState(rd.HardState))
 	}
-	return buf, entries, nil
+	return buf, next, nil
+}
+
+// replaceFrom returns the log after the compaction point snapIndex with
+// every entry from newEntries[0].Index on replaced by newEntries.
+func replaceFrom(snapIndex uint64, log, newEntries []raft.Entry) ([]raft.Entry, error) {
+	first := newEntries[0].Index
+	last := snapIndex + uint64(len(log))
+	if first > last+1 || first <= snapIndex {
+		return nil, fmt.Errorf("raftstore: entries from %d do not fit the saved log %d..%d", first, snapIndex+1, last)
+	}
+	return append(append([]raft.Entry(nil), log[:first-1-snapIndex]...), newEntries...), nil
+}
+
+// rewrite applies a compaction or an installed snapshot by writing a new
+// file with only what is still needed and atomically replacing the old one.
+func (s *Store) rewrite(rd raft.Ready) error {
+	next := s.state
+	if rd.HardStateChanged {
+		next.HardState = rd.HardState
+	}
+	switch {
+	case rd.Snapshot != nil:
+		next.Snapshot = raft.Snapshot{Index: rd.Snapshot.Index, Term: rd.Snapshot.Term}
+		next.Entries = append([]raft.Entry(nil), rd.Entries...)
+	default:
+		compacted := *rd.Compacted
+		drop := compacted.Index - next.Snapshot.Index
+		if compacted.Index < next.Snapshot.Index || drop > uint64(len(next.Entries)) {
+			return fmt.Errorf("raftstore: compaction to %d outside the saved log", compacted.Index)
+		}
+		next.Entries = append([]raft.Entry(nil), next.Entries[drop:]...)
+		next.Snapshot = raft.Snapshot{Index: compacted.Index, Term: compacted.Term}
+		if len(rd.Entries) > 0 {
+			var err error
+			if next.Entries, err = replaceFrom(next.Snapshot.Index, next.Entries, rd.Entries); err != nil {
+				return err
+			}
+		}
+	}
+	var buf []byte
+	buf = appendRecord(buf, typeSnapshot, encodeSnapshot(next.Snapshot))
+	buf = appendRecord(buf, typeHardState, encodeHardState(next.HardState))
+	if len(next.Entries) > 0 {
+		buf = appendRecord(buf, typeEntries, encodeEntries(next.Entries))
+	}
+	path := filepath.Join(s.dir, fileName)
+	temp := path + ".tmp"
+	file, err := os.OpenFile(temp, os.O_RDWR|os.O_CREATE|os.O_TRUNC, 0o644)
+	if err != nil {
+		return err
+	}
+	if _, err := file.Write(buf); err == nil {
+		err = file.Sync()
+	}
+	if err != nil {
+		_ = file.Close()
+		return err
+	}
+	if err := os.Rename(temp, path); err != nil {
+		_ = file.Close()
+		return err
+	}
+	if err := fsutil.SyncDir(s.dir); err != nil {
+		_ = file.Close()
+		return err
+	}
+	_ = s.file.Close()
+	s.file = file // positioned at the end: later records append
+	s.state = next
+	return nil
 }
 
 // Close closes the file.
@@ -163,6 +250,12 @@ func encodeEntries(entries []raft.Entry) []byte {
 		body = append(body, entry.Data...)
 	}
 	return body
+}
+
+func encodeSnapshot(snapshot raft.Snapshot) []byte {
+	var body []byte
+	body = binary.BigEndian.AppendUint64(body, snapshot.Index)
+	return binary.BigEndian.AppendUint64(body, snapshot.Term)
 }
 
 func encodeHardState(hardState raft.HardState) []byte {
@@ -234,6 +327,13 @@ func apply(state *State, recordType byte, body []byte) error {
 			Commit: binary.BigEndian.Uint64(body[16:24]),
 		}
 		return nil
+	case typeSnapshot:
+		if len(body) != 16 {
+			return fmt.Errorf("snapshot record has %d bytes, want 16", len(body))
+		}
+		state.Snapshot = raft.Snapshot{Index: binary.BigEndian.Uint64(body[0:8]), Term: binary.BigEndian.Uint64(body[8:16])}
+		state.Entries = nil
+		return nil
 	case typeEntries:
 		entries, err := decodeEntries(body)
 		if err != nil {
@@ -242,16 +342,16 @@ func apply(state *State, recordType byte, body []byte) error {
 		if len(entries) == 0 {
 			return errors.New("empty entries record")
 		}
-		first := entries[0].Index
-		if first == 0 || first > uint64(len(state.Entries))+1 {
-			return fmt.Errorf("entries from %d leave a gap after %d entries", first, len(state.Entries))
-		}
 		for position, entry := range entries {
-			if entry.Index != first+uint64(position) {
+			if entry.Index != entries[0].Index+uint64(position) {
 				return fmt.Errorf("entry index %d out of sequence", entry.Index)
 			}
 		}
-		state.Entries = append(state.Entries[:first-1], entries...)
+		replaced, err := replaceFrom(state.Snapshot.Index, state.Entries, entries)
+		if err != nil {
+			return err
+		}
+		state.Entries = replaced
 		return nil
 	default:
 		return fmt.Errorf("unknown record type %d", recordType)

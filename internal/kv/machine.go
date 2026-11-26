@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"os"
 	"sync"
 
 	"lsm/internal/engine"
@@ -31,29 +32,72 @@ var ErrReservedKey = errors.New("kv: keys starting with \\x00raft/ are reserved"
 // loses, it loses together with the applied index, and the Raft log (which
 // is fsynced) has the entries to apply again.
 type Machine struct {
-	db *engine.DB
+	dir     string
+	options engine.Options
 
+	// mu guards db (replaced by Restore) and applied.
 	mu      sync.RWMutex
+	db      *engine.DB
 	applied uint64
-	// watchers are woken whenever applied moves (used by reads, step 10).
+	// cond wakes WaitApplied whenever applied moves.
 	cond *sync.Cond
 }
 
-// New wraps db, reading the applied index it holds.
-func New(db *engine.DB) (*Machine, error) {
-	m := &Machine{db: db}
+// Open opens (or creates) the database in dir with options (DataDir is set
+// to dir) and reads the applied index it holds. A database left half
+// restored by a crash during Restore is discarded: the Raft runtime restores
+// it again from its snapshot file.
+func Open(dir string, options engine.Options) (*Machine, error) {
+	options.DataDir = dir
+	m := &Machine{dir: dir, options: options}
 	m.cond = sync.NewCond(&m.mu)
-	value, ok, err := db.Get(appliedKey)
-	if err != nil {
-		return nil, fmt.Errorf("kv: read applied index: %w", err)
-	}
-	if ok {
-		if len(value) != 8 {
-			return nil, fmt.Errorf("kv: applied index has %d bytes, want 8", len(value))
+	if _, err := os.Stat(dir + ".restoring"); err == nil {
+		if err := os.RemoveAll(dir); err != nil {
+			return nil, err
 		}
-		m.applied = binary.BigEndian.Uint64(value)
+		if err := os.Remove(dir + ".restoring"); err != nil {
+			return nil, err
+		}
+	}
+	if err := m.openLocked(); err != nil {
+		return nil, err
 	}
 	return m, nil
+}
+
+// openLocked opens the engine and reads the applied index.
+func (m *Machine) openLocked() error {
+	db, err := engine.Open(m.options)
+	if err != nil {
+		return err
+	}
+	value, ok, err := db.Get(appliedKey)
+	if err != nil {
+		db.Close()
+		return fmt.Errorf("kv: read applied index: %w", err)
+	}
+	applied := uint64(0)
+	if ok {
+		if len(value) != 8 {
+			db.Close()
+			return fmt.Errorf("kv: applied index has %d bytes, want 8", len(value))
+		}
+		applied = binary.BigEndian.Uint64(value)
+	}
+	m.db, m.applied = db, applied
+	return nil
+}
+
+// Close closes the database.
+func (m *Machine) Close() error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.db == nil {
+		return nil
+	}
+	err := m.db.Close()
+	m.db = nil
+	return err
 }
 
 // Applied returns the index of the last applied entry.
@@ -93,7 +137,10 @@ func (m *Machine) Apply(entries []raft.Entry) error {
 	}
 	last := entries[len(entries)-1].Index
 	batch.Put(appliedKey, binary.BigEndian.AppendUint64(nil, last))
-	if err := m.db.Write(&batch); err != nil {
+	m.mu.RLock()
+	err := m.db.Write(&batch)
+	m.mu.RUnlock()
+	if err != nil {
 		return err
 	}
 	m.mu.Lock()
@@ -109,6 +156,8 @@ func (m *Machine) Get(key []byte) ([]byte, bool, error) {
 	if bytes.HasPrefix(key, []byte(ReservedPrefix)) {
 		return nil, false, ErrReservedKey
 	}
+	m.mu.RLock()
+	defer m.mu.RUnlock()
 	return m.db.Get(key)
 }
 

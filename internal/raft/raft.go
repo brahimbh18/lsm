@@ -16,8 +16,8 @@
 //
 // Implemented so far: leader election (step 1), log replication (step 2),
 // commitment with the election restriction (step 3), persistence with
-// restart from saved state (step 4), and linearizable reads with ReadIndex
-// (step 10).
+// restart from saved state (step 4), log compaction with snapshots (step 5),
+// and linearizable reads with ReadIndex (step 10).
 package raft
 
 import (
@@ -78,9 +78,13 @@ type Config struct {
 	// seeded with ID. Tests pass a seeded source to reproduce a run.
 	Rand *rand.Rand
 
-	// HardState and Entries restore a node from what it saved before it
-	// stopped (zero values for a brand-new node). Applied is how far the
-	// caller's state machine got; entries after it are handed out again.
+	// Snapshot, HardState, and Entries restore a node from what it saved
+	// before it stopped (zero values for a brand-new node): Snapshot is the
+	// position the log was compacted to (Data unused), and Entries are the
+	// entries after it. Applied is how far the caller's state machine got;
+	// it must be at least Snapshot.Index; entries after it are handed out
+	// again.
+	Snapshot  Snapshot
 	HardState HardState
 	Entries   []Entry
 	Applied   uint64
@@ -122,6 +126,13 @@ type Ready struct {
 	// once the state machine has applied Index; one without OK failed
 	// because this node stopped being leader.
 	ReadStates []ReadState
+	// Snapshot, when set, arrived from the leader: save it (with its Data)
+	// and the HardState, replace the stored log with Entries, and restore
+	// the state machine from Data before applying CommittedEntries.
+	Snapshot *Snapshot
+	// Compacted, when set, is the new compaction point after Compact: the
+	// stored log may drop every entry up to Compacted.Index.
+	Compacted *Snapshot
 }
 
 // ReadState is the answer to one ReadIndex request.
@@ -140,6 +151,8 @@ type Status struct {
 	LastIndex uint64
 	Commit    uint64
 	Applied   uint64
+	// SnapshotIndex is where the log starts: entries up to it are compacted.
+	SnapshotIndex uint64
 }
 
 // Raft is one node's Raft state machine.
@@ -154,8 +167,16 @@ type Raft struct {
 	term uint64
 	// votedFor is the candidate this node voted for in term, or None.
 	votedFor NodeID
-	// log holds the entries; log[i] has Index i+1.
-	log []Entry
+	// log holds the entries after the compaction point: log[i] has Index
+	// snapIndex+i+1. Entries up to snapIndex were compacted away; snapTerm
+	// is the term of entry snapIndex (needed for the consistency check).
+	log       []Entry
+	snapIndex uint64
+	snapTerm  uint64
+	// installed is a snapshot received from the leader, and compacted a
+	// local compaction, not yet handed out by Ready.
+	installed *Snapshot
+	compacted *Snapshot
 
 	// commit is the highest index known to be committed: stored on a
 	// majority, and so guaranteed to be in every future leader's log. It
@@ -180,6 +201,9 @@ type Raft struct {
 	// the leader's. It only grows. Step 3 uses it to decide commits.
 	match      map[NodeID]uint64
 	maxEntries int
+	// snapshotWait[p] counts down the ticks before a snapshot to p may be
+	// sent again; while it runs, p gets plain heartbeats instead.
+	snapshotWait map[NodeID]int
 
 	electionTick  int
 	heartbeatTick int
@@ -252,7 +276,7 @@ func New(config Config) (*Raft, error) {
 		rand:          random,
 		maxEntries:    maxEntries,
 	}
-	if err := r.restore(config.HardState, config.Entries, config.Applied); err != nil {
+	if err := r.restore(config.Snapshot, config.HardState, config.Entries, config.Applied); err != nil {
 		return nil, err
 	}
 	// Restart as a follower in the saved term. Leadership is never restored:
@@ -262,37 +286,60 @@ func New(config Config) (*Raft, error) {
 }
 
 // restore loads saved state, checking that it is consistent.
-func (r *Raft) restore(hardState HardState, entries []Entry, applied uint64) error {
+func (r *Raft) restore(snapshot Snapshot, hardState HardState, entries []Entry, applied uint64) error {
+	previousTerm := snapshot.Term
 	for position, entry := range entries {
-		if entry.Index != uint64(position+1) {
-			return fmt.Errorf("raft: saved entry %d has index %d, want %d", position, entry.Index, position+1)
+		if want := snapshot.Index + uint64(position) + 1; entry.Index != want {
+			return fmt.Errorf("raft: saved entry %d has index %d, want %d", position, entry.Index, want)
 		}
-		if entry.Term > hardState.Term || (position > 0 && entry.Term < entries[position-1].Term) {
+		if entry.Term > hardState.Term || entry.Term < previousTerm {
 			return fmt.Errorf("raft: saved entry %d has term %d, out of order or after saved term %d",
 				entry.Index, entry.Term, hardState.Term)
 		}
+		previousTerm = entry.Term
 	}
-	if hardState.Commit > uint64(len(entries)) || applied > hardState.Commit {
-		return fmt.Errorf("raft: saved commit %d or applied %d past the %d saved entries",
-			hardState.Commit, applied, len(entries))
+	commit := max(hardState.Commit, snapshot.Index)
+	last := snapshot.Index + uint64(len(entries))
+	if commit > last || applied > commit || applied < snapshot.Index {
+		return fmt.Errorf("raft: saved commit %d or applied %d outside the snapshot %d and log end %d",
+			commit, applied, snapshot.Index, last)
 	}
-	r.term, r.votedFor, r.commit = hardState.Term, hardState.Vote, hardState.Commit
+	r.term, r.votedFor, r.commit = hardState.Term, hardState.Vote, commit
+	r.snapIndex, r.snapTerm = snapshot.Index, snapshot.Term
 	r.log = slices.Clone(entries)
 	r.applied = applied
 	r.saved = hardState
 	return nil
 }
 
+// Compact discards the log up to and including index, which the caller's
+// state machine has applied and saved durably as a snapshot (the caller must
+// be able to produce that snapshot for followers that need it). The next
+// Ready reports it in Compacted so storage can drop those entries.
+func (r *Raft) Compact(index uint64) (Snapshot, error) {
+	if index <= r.snapIndex {
+		return Snapshot{Index: r.snapIndex, Term: r.snapTerm}, nil
+	}
+	if index > r.applied {
+		return Snapshot{}, fmt.Errorf("raft: cannot compact to %d past the applied index %d", index, r.applied)
+	}
+	term := r.termAt(index)
+	r.log = slices.Clone(r.log[index-r.snapIndex:])
+	r.snapIndex, r.snapTerm = index, term
+	r.compacted = &Snapshot{Index: index, Term: term}
+	return *r.compacted, nil
+}
+
 // Status reports the node's current role, term, and known leader.
 func (r *Raft) Status() Status {
 	return Status{ID: r.id, State: r.state, Term: r.term, Leader: r.leader,
-		LastIndex: r.lastIndex(), Commit: r.commit, Applied: r.applied}
+		LastIndex: r.lastIndex(), Commit: r.commit, Applied: r.applied, SnapshotIndex: r.snapIndex}
 }
 
 // HasReady reports whether Ready would return any work.
 func (r *Raft) HasReady() bool {
 	return len(r.msgs) > 0 || r.hardState() != r.saved || r.unsavedFrom != 0 || r.applied < r.commit ||
-		len(r.readStates) > 0
+		len(r.readStates) > 0 || r.installed != nil || r.compacted != nil
 }
 
 // Ready returns the work produced since the last call and considers it
@@ -308,14 +355,20 @@ func (r *Raft) Ready() Ready {
 		rd.HardState, rd.HardStateChanged = hardState, true
 		r.saved = hardState
 	}
-	if r.unsavedFrom != 0 {
-		rd.Entries = slices.Clone(r.log[r.unsavedFrom-1:])
+	if r.installed != nil {
+		// A new snapshot replaces the whole stored log.
+		rd.Snapshot, r.installed = r.installed, nil
+		rd.Entries = slices.Clone(r.log)
+		r.unsavedFrom = 0
+	} else if r.unsavedFrom != 0 {
+		rd.Entries = slices.Clone(r.between(r.unsavedFrom-1, r.lastIndex()))
 		r.unsavedFrom = 0
 	}
+	rd.Compacted, r.compacted = r.compacted, nil
 	rd.Messages, r.msgs = r.msgs, nil
 	rd.ReadStates, r.readStates = r.readStates, nil
 	if r.applied < r.commit {
-		rd.CommittedEntries = slices.Clone(r.log[r.applied:r.commit])
+		rd.CommittedEntries = slices.Clone(r.between(r.applied, r.commit))
 		r.applied = r.commit
 	}
 	return rd
@@ -427,6 +480,11 @@ func (r *Raft) failReads() {
 // Tick advances the node's logical clock by one tick.
 func (r *Raft) Tick() {
 	if r.state == Leader {
+		for peer, wait := range r.snapshotWait {
+			if wait > 0 {
+				r.snapshotWait[peer] = wait - 1
+			}
+		}
 		r.heartbeatElapsed++
 		if r.heartbeatElapsed >= r.heartbeatTick {
 			r.heartbeatElapsed = 0
@@ -456,7 +514,7 @@ func (r *Raft) Step(m Message) error {
 		// that term. Only an AppendEntries tells us who the leader is; a
 		// RequestVote comes from a candidate that has not won yet.
 		leader := None
-		if m.Type == MsgAppendEntries {
+		if m.Type == MsgAppendEntries || m.Type == MsgSnapshot {
 			leader = m.From
 		}
 		r.becomeFollower(m.Term, leader)
@@ -468,7 +526,7 @@ func (r *Raft) Step(m Message) error {
 		switch m.Type {
 		case MsgRequestVote:
 			r.send(Message{Type: MsgRequestVoteResponse, To: m.From, Granted: false})
-		case MsgAppendEntries:
+		case MsgAppendEntries, MsgSnapshot:
 			r.send(Message{Type: MsgAppendEntriesResponse, To: m.From, Success: false})
 		}
 		return nil
@@ -484,6 +542,8 @@ func (r *Raft) Step(m Message) error {
 		r.handleAppendEntries(m)
 	case MsgAppendEntriesResponse:
 		r.handleAppendEntriesResponse(m)
+	case MsgSnapshot:
+		r.handleSnapshot(m)
 	default:
 		return fmt.Errorf("raft: unknown message type %v", m.Type)
 	}
@@ -561,6 +621,14 @@ func (r *Raft) handleAppendEntries(m Message) {
 		r.resetElectionTimer()
 	}
 
+	// Entries up to our compaction point are committed, so they equal the
+	// leader's (Leader Completeness): skip them and check from there.
+	if m.PrevLogIndex < r.snapIndex {
+		skip := min(r.snapIndex-m.PrevLogIndex, uint64(len(m.Entries)))
+		m.Entries = m.Entries[skip:]
+		m.PrevLogIndex, m.PrevLogTerm = r.snapIndex, r.snapTerm
+	}
+
 	// Consistency check: do we hold the entry just before the new ones?
 	if m.PrevLogIndex > r.lastIndex() {
 		// Our log is too short: tell the leader where it ends.
@@ -572,7 +640,7 @@ func (r *Raft) handleAppendEntries(m Message) {
 		// We hold a different entry there. Report its term and where that
 		// term starts in our log, so the leader can skip the whole term.
 		first := m.PrevLogIndex
-		for first > 1 && r.termAt(first-1) == term {
+		for first > r.snapIndex+1 && r.termAt(first-1) == term {
 			first--
 		}
 		r.send(Message{Type: MsgAppendEntriesResponse, To: m.From, PrevLogIndex: m.PrevLogIndex,
@@ -590,7 +658,7 @@ func (r *Raft) handleAppendEntries(m Message) {
 			if r.termAt(entry.Index) == entry.Term {
 				continue
 			}
-			r.log = r.log[:entry.Index-1] // drop the conflicting suffix
+			r.log = r.log[:entry.Index-1-r.snapIndex] // drop the conflicting suffix
 		}
 		r.log = append(r.log, m.Entries[index:]...)
 		r.markUnsaved(entry.Index)
@@ -603,6 +671,40 @@ func (r *Raft) handleAppendEntries(m Message) {
 		r.commit = newCommit
 	}
 	r.send(Message{Type: MsgAppendEntriesResponse, To: m.From, Success: true, MatchIndex: matched, ReadSeq: m.ReadSeq})
+}
+
+// handleSnapshot installs a snapshot from the leader of the current term.
+func (r *Raft) handleSnapshot(m Message) {
+	switch r.state {
+	case Leader:
+		panic(fmt.Sprintf("raft: node %d is leader of term %d and received a snapshot from node %d in the same term",
+			r.id, r.term, m.From))
+	case Candidate:
+		r.becomeFollower(r.term, m.From)
+	default:
+		r.leader = m.From
+		r.resetElectionTimer()
+	}
+	snapshot := m.Snapshot
+	if snapshot == nil || snapshot.Index <= r.commit {
+		// We already have (at least) this much committed: nothing to do.
+		r.send(Message{Type: MsgAppendEntriesResponse, To: m.From, Success: true, MatchIndex: r.commit})
+		return
+	}
+	if snapshot.Index <= r.lastIndex() && r.termAt(snapshot.Index) == snapshot.Term {
+		// Our log continues past the snapshot and agrees at its end: keep
+		// the entries after it.
+		r.log = slices.Clone(r.log[snapshot.Index-r.snapIndex:])
+	} else {
+		r.log = nil
+	}
+	r.snapIndex, r.snapTerm = snapshot.Index, snapshot.Term
+	r.commit = max(r.commit, snapshot.Index)
+	r.applied = snapshot.Index // the state machine is restored from the snapshot
+	installed := *snapshot
+	r.installed = &installed
+	r.compacted = nil
+	r.send(Message{Type: MsgAppendEntriesResponse, To: m.From, Success: true, MatchIndex: snapshot.Index})
 }
 
 // handleAppendEntriesResponse updates the leader's view of a follower's log.
@@ -620,10 +722,13 @@ func (r *Raft) handleAppendEntriesResponse(m Message) {
 		// Responses can arrive out of order: only ever move forward.
 		r.match[peer] = max(r.match[peer], m.MatchIndex)
 		r.next[peer] = max(r.next[peer], m.MatchIndex+1)
+		if r.match[peer] >= r.snapIndex {
+			delete(r.snapshotWait, peer) // a snapshot sent to it has landed
+		}
 		if r.maybeCommit() {
 			// Tell followers right away instead of at the next heartbeat.
 			r.broadcastAppend()
-		} else if r.next[peer] <= r.lastIndex() {
+		} else if r.next[peer] <= r.lastIndex() && r.snapshotWait[peer] == 0 {
 			r.sendAppend(peer) // more to send (the batch was capped)
 		}
 		return
@@ -726,6 +831,7 @@ func (r *Raft) becomeLeader() {
 	// rejections move next back until it finds the real match point.
 	r.next = make(map[NodeID]uint64, len(r.peers))
 	r.match = make(map[NodeID]uint64, len(r.peers))
+	r.snapshotWait = make(map[NodeID]int)
 	for _, peer := range r.peers {
 		r.next[peer] = r.lastIndex() + 1
 	}
@@ -757,6 +863,18 @@ func (r *Raft) broadcastAppend() {
 // a follower keeps up, is a runtime optimization for later.)
 func (r *Raft) sendAppend(peer NodeID) {
 	prev := r.next[peer] - 1
+	if prev < r.snapIndex {
+		// The peer needs entries we compacted away: send the snapshot, at
+		// most once per election timeout, and plain heartbeats meanwhile
+		// (PrevLogIndex 0 always matches, so they only confirm leadership).
+		if r.snapshotWait[peer] > 0 {
+			r.send(Message{Type: MsgAppendEntries, To: peer, ReadSeq: r.readSeq})
+			return
+		}
+		r.snapshotWait[peer] = r.electionTick
+		r.send(Message{Type: MsgSnapshot, To: peer, Snapshot: &Snapshot{Index: r.snapIndex, Term: r.snapTerm}})
+		return
+	}
 	end := min(r.lastIndex(), prev+uint64(r.maxEntries))
 	r.send(Message{
 		Type:         MsgAppendEntries,
@@ -765,7 +883,7 @@ func (r *Raft) sendAppend(peer NodeID) {
 		PrevLogTerm:  r.termAt(prev),
 		// Copy: the message must not share memory with our log, which can
 		// later be truncated and overwritten if we become a follower.
-		Entries: slices.Clone(r.log[prev:end]),
+		Entries: slices.Clone(r.between(prev, end)),
 		Commit:  r.commit,
 		ReadSeq: r.readSeq,
 	})
@@ -773,21 +891,29 @@ func (r *Raft) sendAppend(peer NodeID) {
 
 // lastIndex is the index of the last entry, or 0 for an empty log.
 func (r *Raft) lastIndex() uint64 {
-	return uint64(len(r.log))
+	return r.snapIndex + uint64(len(r.log))
+}
+
+// between returns the entries with prev < index <= end (shared memory).
+func (r *Raft) between(prev, end uint64) []Entry {
+	return r.log[prev-r.snapIndex : end-r.snapIndex]
 }
 
 // termAt is the term of the entry at index, or 0 for index 0 (the empty
 // prefix before the first entry) and for indexes past the end.
 func (r *Raft) termAt(index uint64) uint64 {
-	if index == 0 || index > r.lastIndex() {
-		return 0
+	switch {
+	case index == r.snapIndex:
+		return r.snapTerm
+	case index < r.snapIndex || index > r.lastIndex():
+		return 0 // compacted away, or past the end
 	}
-	return r.log[index-1].Term
+	return r.log[index-r.snapIndex-1].Term
 }
 
 // lastIndexOfTerm is the index of the last entry with the given term, or 0.
 func (r *Raft) lastIndexOfTerm(term uint64) uint64 {
-	for index := r.lastIndex(); index > 0; index-- {
+	for index := r.lastIndex(); index > r.snapIndex; index-- {
 		switch entryTerm := r.termAt(index); {
 		case entryTerm == term:
 			return index

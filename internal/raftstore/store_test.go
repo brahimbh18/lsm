@@ -238,3 +238,70 @@ func TestRandomSavesAndCrashes(t *testing.T) {
 		}
 	}
 }
+
+func TestCompactionRewritesTheFileSmaller(t *testing.T) {
+	dir := t.TempDir()
+	store, _ := mustOpen(t, dir)
+	terms := make([]uint64, 200)
+	for i := range terms {
+		terms[i] = 1
+	}
+	store.Save(raft.Ready{Entries: entries(1, terms...), HardStateChanged: true, HardState: raft.HardState{Term: 1, Commit: 200}})
+	path := filepath.Join(dir, fileName)
+	before, _ := os.Stat(path)
+	if err := store.Save(raft.Ready{Compacted: &raft.Snapshot{Index: 190, Term: 1}}); err != nil {
+		t.Fatal(err)
+	}
+	after, _ := os.Stat(path)
+	if after.Size() >= before.Size()/5 {
+		t.Fatalf("file is %d bytes after compacting 190 of 200 entries (was %d)", after.Size(), before.Size())
+	}
+	// Appends after a rewrite go to the new file.
+	store.Save(raft.Ready{Entries: entries(201, 2)})
+	store.Close()
+	store, state := mustOpen(t, dir)
+	defer store.Close()
+	if state.Snapshot.Index != 190 || len(state.Entries) != 11 || state.Entries[0].Index != 191 ||
+		state.Entries[10].Index != 201 || state.HardState.Commit != 200 {
+		t.Fatalf("reopened: snapshot %+v, %d entries from %d, hardstate %+v",
+			state.Snapshot, len(state.Entries), state.Entries[0].Index, state.HardState)
+	}
+}
+
+func TestInstalledSnapshotReplacesTheLog(t *testing.T) {
+	dir := t.TempDir()
+	store, _ := mustOpen(t, dir)
+	store.Save(raft.Ready{Entries: entries(1, 1, 1, 1)})
+	err := store.Save(raft.Ready{Snapshot: &raft.Snapshot{Index: 10, Term: 3, Data: []byte("ignored")},
+		Entries: entries(11, 3), HardStateChanged: true, HardState: raft.HardState{Term: 3, Commit: 10}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	store.Close()
+	store, state := mustOpen(t, dir)
+	defer store.Close()
+	if state.Snapshot.Index != 10 || state.Snapshot.Term != 3 || len(state.Entries) != 1 || state.Entries[0].Index != 11 {
+		t.Fatalf("reopened after install: snapshot %+v, entries %+v", state.Snapshot, state.Entries)
+	}
+	if state.Snapshot.Data != nil {
+		t.Fatal("snapshot data was stored; the caller keeps it")
+	}
+}
+
+func TestCrashDuringRewriteKeepsTheOldFile(t *testing.T) {
+	dir := t.TempDir()
+	store, _ := mustOpen(t, dir)
+	store.Save(raft.Ready{Entries: entries(1, 1, 1, 1), HardStateChanged: true, HardState: raft.HardState{Term: 1, Commit: 3}})
+	store.Close()
+	// A rewrite crashed after writing part of the new file, before the rename.
+	os.WriteFile(filepath.Join(dir, fileName+".tmp"), []byte("half a new file"), 0o644)
+	store, state := mustOpen(t, dir)
+	defer store.Close()
+	if len(state.Entries) != 3 || state.HardState.Commit != 3 {
+		t.Fatalf("state = %+v, want the old file's 3 entries", state)
+	}
+	// The next compaction replaces the leftover temporary file.
+	if err := store.Save(raft.Ready{Compacted: &raft.Snapshot{Index: 2, Term: 1}}); err != nil {
+		t.Fatal(err)
+	}
+}
