@@ -91,6 +91,16 @@ func (s *Store) translate(err error) error {
 	}
 }
 
+// Status describes this node for the STATUS command.
+func (s *Store) Status() string {
+	status := s.node.Status()
+	leaderAddr := s.clientAddrs[status.Leader]
+	return fmt.Sprintf("id:%d\r\nrole:%s\r\nterm:%d\r\nleader:%d\r\nleader_addr:%s\r\n"+
+		"last_index:%d\r\ncommit:%d\r\napplied:%d\r\nmachine_applied:%d\r\n",
+		status.ID, status.State, status.Term, status.Leader, leaderAddr,
+		status.LastIndex, status.Commit, status.Applied, s.machine.Applied())
+}
+
 // clientError is an error whose RESP error line is shown to the client as is.
 type clientError string
 

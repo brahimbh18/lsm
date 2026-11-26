@@ -8,3 +8,9 @@ data/*
 /lsm
 /lsm-server
 bin/
+
+# Personal explanation notes (not part of the project)
+/notes/
+
+# Local cluster run by scripts/local-cluster.sh
+/local-cluster/

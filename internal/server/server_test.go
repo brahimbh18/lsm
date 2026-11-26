@@ -3,6 +3,7 @@ package server
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"errors"
 	"net"
 	"testing"
@@ -145,5 +146,97 @@ func TestOnlyBasicCommandsAreSupported(t *testing.T) {
 		if want := "-ERR wrong number of arguments for '" + string(cmd.Name) + "' command\r\n"; string(got) != want {
 			t.Errorf("%s reply = %q, want %q", cmd.Name, got, want)
 		}
+	}
+}
+
+// slowStore blocks in Put until released, to hold a command in flight.
+type slowStore struct {
+	started, release chan struct{}
+}
+
+func (s *slowStore) Put(key, value []byte) error {
+	close(s.started)
+	<-s.release
+	return nil
+}
+func (s *slowStore) Get(key []byte) ([]byte, bool, error) { return nil, false, nil }
+func (s *slowStore) Delete(key []byte) error              { return nil }
+func (s *slowStore) Status() string                       { return "role:test\r\n" }
+
+func TestShutdownFinishesInFlightCommandsAndClosesIdleOnes(t *testing.T) {
+	store := &slowStore{started: make(chan struct{}), release: make(chan struct{})}
+	srv := New(store, Config{IdleTimeout: time.Minute})
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	served := make(chan error, 1)
+	go func() { served <- srv.Serve(listener) }()
+
+	busy, _ := net.Dial("tcp", listener.Addr().String())
+	defer busy.Close()
+	idle, _ := net.Dial("tcp", listener.Addr().String())
+	defer idle.Close()
+	busy.Write(command("SET", "k", "v"))
+	<-store.started
+
+	shutdown := make(chan error, 1)
+	go func() { shutdown <- srv.Shutdown(context.Background()) }()
+	// The idle connection is closed right away.
+	idle.SetReadDeadline(time.Now().Add(2 * time.Second))
+	if _, err := idle.Read(make([]byte, 1)); err == nil {
+		t.Fatal("idle connection still open during shutdown")
+	}
+	select {
+	case <-shutdown:
+		t.Fatal("Shutdown returned while a command was still running")
+	case <-time.After(50 * time.Millisecond):
+	}
+	// The in-flight command finishes and its client gets the reply.
+	close(store.release)
+	busy.SetReadDeadline(time.Now().Add(2 * time.Second))
+	reply, err := bufio.NewReader(busy).ReadString('\n')
+	if err != nil || reply != "+OK\r\n" {
+		t.Fatalf("in-flight command reply = %q, %v; want +OK", reply, err)
+	}
+	if err := <-shutdown; err != nil {
+		t.Fatalf("Shutdown: %v", err)
+	}
+	if err := <-served; !errors.Is(err, net.ErrClosed) {
+		t.Fatalf("Serve returned %v, want net.ErrClosed", err)
+	}
+}
+
+func TestShutdownDeadlineClosesStuckConnections(t *testing.T) {
+	store := &slowStore{started: make(chan struct{}), release: make(chan struct{})}
+	defer close(store.release)
+	srv := New(store, Config{IdleTimeout: time.Minute})
+	listener, _ := net.Listen("tcp", "127.0.0.1:0")
+	go srv.Serve(listener)
+	conn, _ := net.Dial("tcp", listener.Addr().String())
+	defer conn.Close()
+	conn.Write(command("SET", "k", "v"))
+	<-store.started
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	go func() {
+		time.Sleep(200 * time.Millisecond)
+		store.release <- struct{}{} // unblock Put after the deadline passed
+	}()
+	if err := srv.Shutdown(ctx); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("Shutdown with a stuck command: err = %v, want DeadlineExceeded", err)
+	}
+}
+
+func TestStatusCommand(t *testing.T) {
+	srv := New(&slowStore{}, Config{})
+	out, _ := srv.dispatch(protocol.Command{Name: []byte("STATUS")}, nil)
+	if !bytes.Equal(out, protocol.Bulk(nil, []byte("role:test\r\n"))) {
+		t.Fatalf("STATUS = %q", out)
+	}
+	plain := New(&failingReadStore{}, Config{})
+	out, _ = plain.dispatch(protocol.Command{Name: []byte("STATUS")}, nil)
+	if !bytes.HasPrefix(out, []byte("-ERR")) {
+		t.Fatalf("STATUS on a store without status = %q, want an error", out)
 	}
 }

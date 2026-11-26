@@ -1,9 +1,12 @@
 package server
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"net"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"lsm/internal/engine"
@@ -14,6 +17,12 @@ type Store interface {
 	Put(key, value []byte) error
 	Get(key []byte) ([]byte, bool, error)
 	Delete(key []byte) error
+}
+
+// StatusReporter is implemented by stores that can describe themselves; the
+// STATUS command returns the text as a bulk string ("field:value" lines).
+type StatusReporter interface {
+	Status() string
 }
 
 type Config struct {
@@ -32,6 +41,12 @@ type Server struct {
 	cfg   Config
 	store Store
 	sem   chan struct{}
+
+	mu       sync.Mutex
+	listener net.Listener
+	conns    map[net.Conn]struct{}
+	active   sync.WaitGroup
+	stopping atomic.Bool
 }
 
 func New(store Store, cfg Config) *Server {
@@ -47,11 +62,52 @@ func New(store Store, cfg Config) *Server {
 	if cfg.ReadBufferSize <= 0 {
 		cfg.ReadBufferSize = DefaultConfig.ReadBufferSize
 	}
-	return &Server{cfg: cfg, store: store, sem: make(chan struct{}, cfg.MaxConnections)}
+	return &Server{cfg: cfg, store: store, sem: make(chan struct{}, cfg.MaxConnections),
+		conns: make(map[net.Conn]struct{})}
+}
+
+// Shutdown stops accepting connections and waits for open ones to finish:
+// each connection completes the command it is running, sends the reply, and
+// closes; idle connections close at once. Connections still running when
+// ctx ends are closed. Serve returns net.ErrClosed.
+func (s *Server) Shutdown(ctx context.Context) error {
+	s.stopping.Store(true)
+	s.mu.Lock()
+	if s.listener != nil {
+		_ = s.listener.Close()
+	}
+	for conn := range s.conns {
+		// Wake connections blocked waiting for a request.
+		_ = conn.SetReadDeadline(time.Now())
+	}
+	s.mu.Unlock()
+	finished := make(chan struct{})
+	go func() {
+		s.active.Wait()
+		close(finished)
+	}()
+	select {
+	case <-finished:
+		return nil
+	case <-ctx.Done():
+		s.mu.Lock()
+		for conn := range s.conns {
+			_ = conn.Close()
+		}
+		s.mu.Unlock()
+		<-finished
+		return ctx.Err()
+	}
 }
 
 func (s *Server) Serve(ln net.Listener) error {
 	defer ln.Close()
+	s.mu.Lock()
+	s.listener = ln
+	s.mu.Unlock()
+	if s.stopping.Load() {
+		return net.ErrClosed
+	}
 	for {
 		conn, err := ln.Accept()
 		if err != nil {
@@ -62,8 +118,18 @@ func (s *Server) Serve(ln net.Listener) error {
 		}
 		select {
 		case s.sem <- struct{}{}:
+			s.mu.Lock()
+			s.conns[conn] = struct{}{}
+			s.active.Add(1)
+			s.mu.Unlock()
 			go func() {
-				defer func() { <-s.sem }()
+				defer func() {
+					s.mu.Lock()
+					delete(s.conns, conn)
+					s.mu.Unlock()
+					s.active.Done()
+					<-s.sem
+				}()
 				s.serveConn(conn)
 			}()
 		default:
@@ -79,6 +145,9 @@ func (s *Server) serveConn(conn net.Conn) {
 	readBuf := make([]byte, s.cfg.ReadBufferSize)
 	out := make([]byte, 0, s.cfg.ReadBufferSize)
 	for {
+		if s.stopping.Load() {
+			return // shutting down: the previous command was answered
+		}
 		_ = conn.SetReadDeadline(time.Now().Add(s.cfg.IdleTimeout))
 		n, err := conn.Read(readBuf)
 		if n > 0 {
@@ -127,6 +196,12 @@ func (s *Server) serveConn(conn net.Conn) {
 func (s *Server) dispatch(cmd protocol.Command, out []byte) ([]byte, bool) {
 	name := string(cmd.Name)
 	switch name {
+	case "STATUS":
+		reporter, ok := s.store.(StatusReporter)
+		if !ok {
+			return protocol.Error(out, []byte("ERR STATUS is not available on this server")), false
+		}
+		return protocol.Bulk(out, []byte(reporter.Status())), false
 	case "PING":
 		if len(cmd.Args) != 0 {
 			return wrongArgs(out, name), false

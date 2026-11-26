@@ -8,6 +8,7 @@
 package cluster
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"log"
@@ -25,6 +26,9 @@ import (
 	"lsm/internal/server"
 	"lsm/internal/transport"
 )
+
+// shutdownGrace bounds how long Stop waits for client commands to finish.
+const shutdownGrace = 5 * time.Second
 
 // Config describes one node of a cluster.
 type Config struct {
@@ -155,9 +159,18 @@ func (n *Node) Stop() error {
 func (n *Node) close() error {
 	var errs []error
 	if n.listener != nil {
-		_ = n.listener.Close()
-		if err := <-n.served; err != nil && !errors.Is(err, net.ErrClosed) {
-			errs = append(errs, err)
+		// Let in-flight client commands finish (they need Raft running).
+		ctx, cancel := context.WithTimeout(context.Background(), shutdownGrace)
+		if n.server != nil {
+			_ = n.server.Shutdown(ctx)
+		} else {
+			_ = n.listener.Close()
+		}
+		cancel()
+		if n.server != nil {
+			if err := <-n.served; err != nil && !errors.Is(err, net.ErrClosed) {
+				errs = append(errs, err)
+			}
 		}
 	}
 	if n.raft != nil {
