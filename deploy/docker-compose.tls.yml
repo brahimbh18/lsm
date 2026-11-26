@@ -1,0 +1,49 @@
+# Override for deploy/docker-compose.yml: mutual TLS between nodes and TLS
+# on the client ports, with certificates issued by a one-shot "certs"
+# service into a volume (created once; later runs reuse its CA).
+#
+#   LSM_PASSWORD=secret docker compose -f deploy/docker-compose.yml -f deploy/docker-compose.tls.yml up -d --build
+#   docker compose -f deploy/docker-compose.yml -f deploy/docker-compose.tls.yml cp node1:/certs/ca.pem ./ca.pem
+#   redis-cli --tls --cacert ca.pem -p 6381 -a secret SET hello world
+#
+# Without cluster mode (-c) redis-cli does not follow MOVED: send it to the
+# shard leader, or use a cluster-aware client.
+
+x-tls-node: &tls-node
+  depends_on:
+    certs:
+      condition: service_completed_successfully
+
+services:
+  certs:
+    build:
+      context: ..
+      dockerfile: Dockerfile
+    image: lsm:latest
+    network_mode: none
+    entrypoint: ["lsm-certs", "--dir", "/certs", "--nodes", "1,2,3", "--hosts", "localhost,127.0.0.1"]
+    volumes: [certs:/certs]
+  node1:
+    <<: *tls-node
+    environment:
+      LSM_TLS_CA: /certs/ca.pem
+      LSM_TLS_CERT: /certs/node-1.pem
+      LSM_TLS_KEY: /certs/node-1-key.pem
+    volumes: [certs:/certs:ro]
+  node2:
+    <<: *tls-node
+    environment:
+      LSM_TLS_CA: /certs/ca.pem
+      LSM_TLS_CERT: /certs/node-2.pem
+      LSM_TLS_KEY: /certs/node-2-key.pem
+    volumes: [certs:/certs:ro]
+  node3:
+    <<: *tls-node
+    environment:
+      LSM_TLS_CA: /certs/ca.pem
+      LSM_TLS_CERT: /certs/node-3.pem
+      LSM_TLS_KEY: /certs/node-3-key.pem
+    volumes: [certs:/certs:ro]
+
+volumes:
+  certs:

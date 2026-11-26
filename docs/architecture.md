@@ -99,8 +99,8 @@ Correctness constraints to preserve when changing these paths:
 
 - **Confirmed:** point lookups read at most one block per candidate table through the table cache. Each table's filter rules out about 99.6% of absent keys without a block read; the rest (filter false positives) cost one block read.
 - **Assumption:** durability of creates, renames, and their ordering relies on `fsync` of the containing directory, as on Linux ext4/xfs. Platforms where directory fsync is a no-op are not covered.
-- **Confirmed:** the RESP server does not track connection goroutines or wait for them when `Serve` returns. The command's listener shutdown therefore does not itself guarantee in-flight requests are drained before deferred DB close.
-- **Not implemented:** replication, consensus, multi-process coordination, snapshots, and distributed durability.
+- **Confirmed:** `Server.Shutdown` stops accepting connections and waits (up to its context's deadline) for running commands to finish; `cmd/lsm-server` closes the DB only after it returns.
+- **Implemented elsewhere:** replication (Raft), sharding, snapshots, and multi-node operation are built on top of this engine by `cmd/lsm-node`; see [distributed.md](distributed.md).
 - **Unverified:** complete crash consistency for each partial SSTable write, manifest update, rename, and deletion point. Tests currently cover orderly close/reopen and selected flush failures, not systematic power-loss fault injection.
 - **Unverified:** race freedom under all supported operation interleavings. Existing concurrency tests cover selected put/get/freeze and put/delete workloads; close during rotation is covered by `TestCloseDuringRotationsDoesNotDeadlock`.
 - **Confirmed:** recovery fails if a manifest-referenced SSTable is missing or undecodable, and deletes unreferenced SSTables and WALs below the boundary. Recovery reads only manifest metadata and table footers and indexes, so a block whose CRC does not match is reported by `Get`, not by `Open`.

@@ -19,6 +19,9 @@
 // It joins as a learner and becomes a voter once it has caught up.
 // CLUSTER REMOVE <id> removes a node; CLUSTER MEMBERS lists the members.
 //
+// Every flag can also be set in the environment as LSM_<FLAG> (LSM_ID,
+// LSM_RAFT, LSM_DATA_DIR, LSM_TLS_CERT, ...); the command line wins.
+//
 // Security (both optional, both recommended off a trusted network):
 //
 //	--tls-ca ca.pem --tls-cert node-1.pem --tls-key node-1-key.pem
@@ -57,6 +60,9 @@ func main() {
 	tlsCert := flag.String("tls-cert", "", "this node's certificate (PEM)")
 	tlsKey := flag.String("tls-key", "", "this node's private key (PEM)")
 	password := flag.String("requirepass", "", "password clients must give with AUTH (default: $LSM_PASSWORD)")
+	if err := applyEnv(flag.CommandLine, os.Getenv); err != nil {
+		log.Fatal(err)
+	}
 	flag.Parse()
 	if *password == "" {
 		*password = os.Getenv("LSM_PASSWORD")

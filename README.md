@@ -1,7 +1,8 @@
 # LSM Key-Value Store
 
 An educational Log-Structured Merge-tree (LSM) key-value store in Go with a
-RESP2-compatible TCP server.
+RESP2-compatible TCP server, and a replicated, sharded cluster built on it with
+a from-scratch Raft implementation ([docs/distributed.md](docs/distributed.md)).
 
 ## Architecture
 
@@ -101,6 +102,8 @@ Command-line flags:
 - `--data-dir`: Database root directory; WALs and SSTables are stored in its `wal/` and `tables/` subdirectories (default: `./data`).
 - `--wal-sync`: WAL durability policy: `always` (default), `everysec`, or `never`.
 - `--wal-sync-interval`: Background sync interval used by `everysec` (default: `1s`).
+- `--tls-cert`, `--tls-key`: serve TLS with this certificate and key (PEM).
+- `--requirepass` (or `LSM_PASSWORD`): clients must `AUTH` with this password.
 
 `everysec` acknowledges writes after they reach the WAL file and syncs the
 active WAL periodically; it also performs a final sync during graceful
@@ -144,8 +147,65 @@ The server supports only these commands:
 | `GET key` | the value, or `(nil)` if the key is missing |
 | `DEL key` | `1` if the key existed, `0` otherwise (one key per call) |
 | `PING` | `PONG` (health check) |
+| `AUTH [default] password` | `OK` when a password is configured and matches |
 
-Any other command replies `ERR unknown command`.
+Any other command replies `ERR unknown command`. Cluster nodes add admin
+commands (`STATUS`, `SHARDS`, `CLUSTER ...`, `SHARD ...`); see
+[docs/distributed.md](docs/distributed.md#admin-commands).
+
+---
+
+## Running a Cluster
+
+`cmd/lsm-node` runs one node of a replicated, sharded cluster. Every node gets
+the same address lists; only `--id` differs. Clients connect to any node:
+`redis-cli -c` follows the `MOVED` redirects to the right shard leader.
+
+### On one machine
+
+```bash
+scripts/local-cluster.sh start 3      # nodes on 127.0.0.1:6381-6383 (Raft on 7001-7003)
+redis-cli -c -p 6381 SET hello world
+redis-cli -p 6382 STATUS
+scripts/local-cluster.sh stop
+```
+
+Or with Docker (three containers on the host network, data in named volumes):
+
+```bash
+docker compose -f deploy/docker-compose.yml up -d --build
+redis-cli -c -p 6381 SET hello world
+```
+
+Add `-f deploy/docker-compose.tls.yml` (and set `LSM_PASSWORD`) for mutual
+TLS and a password; the file shows how to fetch the CA certificate for clients.
+
+### On several machines
+
+```bash
+lsm-node --id 1 \
+  --raft    1=10.0.0.1:7001,2=10.0.0.2:7001,3=10.0.0.3:7001 \
+  --clients 1=10.0.0.1:6380,2=10.0.0.2:6380,3=10.0.0.3:6380 \
+  --data-dir /var/lib/lsm
+```
+
+Every flag can also come from the environment as `LSM_<FLAG>` (`LSM_ID`,
+`LSM_RAFT`, `LSM_DATA_DIR`, ...). `deploy/systemd/` has a service unit and an
+example environment file.
+
+- **Adding a node:** start it with `--join`, then run
+  `CLUSTER ADD <id> <raft addr> <client addr>` on any member. Shards rebalance
+  onto it.
+- **Removing a node:** `CLUSTER REMOVE <id>`; its replicas move to other nodes,
+  then it deletes its copies.
+- **Shards** split automatically at `--split-keys` keys (default 100,000).
+- **Security:** `lsm-certs --dir certs --nodes 1,2,3 --hosts <node IPs>`
+  creates a CA and node certificates; start nodes with
+  `--tls-ca certs/ca.pem --tls-cert certs/node-N.pem --tls-key certs/node-N-key.pem`
+  and `LSM_PASSWORD=...`. Clients: `redis-cli --tls --cacert certs/ca.pem -a <password>`.
+
+`go run ./cmd/lsm-chaos --binary <lsm-node binary> --nodes 5 --duration 60s`
+kills nodes at random while writing, then verifies every acknowledged write.
 
 ---
 

@@ -1,0 +1,55 @@
+# A three-node cluster on this machine.
+#
+#   docker compose -f deploy/docker-compose.yml up -d --build
+#   redis-cli -c -p 6381 SET hello world
+#   redis-cli -p 6381 STATUS
+#   docker compose -f deploy/docker-compose.yml down        # keeps the data volumes
+#
+# With mutual TLS and a password, add the override file (see it for details):
+#
+#   LSM_PASSWORD=secret docker compose -f deploy/docker-compose.yml -f deploy/docker-compose.tls.yml up -d --build
+#
+# The containers use the host's network: a node's addresses (in MOVED
+# redirects, and in the requests nodes send each other) must be reachable
+# both from inside the containers and from your clients, and 127.0.0.1 is
+# the same place for both only on the host network. The ports are the same
+# as scripts/local-cluster.sh, so run one or the other.
+
+x-node: &node
+  build:
+    context: ..
+    dockerfile: Dockerfile
+  image: lsm:latest
+  network_mode: host
+  restart: unless-stopped
+  stop_grace_period: 20s
+
+x-env: &env
+  LSM_RAFT: 1=127.0.0.1:7001,2=127.0.0.1:7002,3=127.0.0.1:7003
+  LSM_CLIENTS: 1=127.0.0.1:6381,2=127.0.0.1:6382,3=127.0.0.1:6383
+  LSM_PASSWORD: ${LSM_PASSWORD:-}
+
+services:
+  node1:
+    <<: *node
+    environment:
+      <<: *env
+      LSM_ID: "1"
+    volumes: [node1:/data]
+  node2:
+    <<: *node
+    environment:
+      <<: *env
+      LSM_ID: "2"
+    volumes: [node2:/data]
+  node3:
+    <<: *node
+    environment:
+      <<: *env
+      LSM_ID: "3"
+    volumes: [node3:/data]
+
+volumes:
+  node1:
+  node2:
+  node3:

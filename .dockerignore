@@ -1,0 +1,9 @@
+.git
+bin
+data
+notes
+local-cluster
+deploy
+certs
+*.log
+.env
