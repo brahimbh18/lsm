@@ -19,6 +19,15 @@ const ReservedPrefix = "\x00raft/"
 
 var appliedKey = []byte(ReservedPrefix + "applied")
 
+// memberPrefix keys hold each member's addresses (the Context of the
+// membership change that added it), so they survive log compaction and
+// travel inside snapshots.
+const memberPrefix = ReservedPrefix + "member/"
+
+func memberKey(id raft.NodeID) []byte {
+	return binary.BigEndian.AppendUint64([]byte(memberPrefix), uint64(id))
+}
+
 // ErrReservedKey is returned for client keys that start with ReservedPrefix.
 var ErrReservedKey = errors.New("kv: keys starting with \\x00raft/ are reserved")
 
@@ -116,6 +125,16 @@ func (m *Machine) Apply(entries []raft.Entry) error {
 	}
 	var batch engine.Batch
 	for _, entry := range entries {
+		if entry.Type == raft.EntryConfChange {
+			if change, err := raft.DecodeConfChange(entry.Data); err == nil {
+				if change.Type == raft.ConfRemove {
+					batch.Delete(memberKey(change.Node))
+				} else if len(change.Context) > 0 {
+					batch.Put(memberKey(change.Node), change.Context)
+				}
+			}
+			continue
+		}
 		if entry.Type != raft.EntryNormal {
 			continue
 		}
@@ -148,6 +167,26 @@ func (m *Machine) Apply(entries []raft.Entry) error {
 	m.cond.Broadcast()
 	m.mu.Unlock()
 	return nil
+}
+
+// Members returns the addresses recorded for members added by membership
+// changes (each node's change Context).
+func (m *Machine) Members() (map[raft.NodeID][]byte, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	it, err := m.db.Scan([]byte(memberPrefix), []byte(ReservedPrefix+"member0"))
+	if err != nil {
+		return nil, err
+	}
+	defer it.Close()
+	members := make(map[raft.NodeID][]byte)
+	for it.Next() {
+		key := it.Key()
+		if len(key) == len(memberPrefix)+8 {
+			members[raft.NodeID(binary.BigEndian.Uint64(key[len(memberPrefix):]))] = bytes.Clone(it.Value())
+		}
+	}
+	return members, it.Err()
 }
 
 // Get reads a key from this node's copy. It does not check that the copy is

@@ -6,6 +6,7 @@ import (
 	"io"
 	"net"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -293,5 +294,82 @@ func TestLaggingNodeCatchesUpFromASnapshotOverRESP(t *testing.T) {
 		if err != nil || !ok || string(value) != fmt.Sprint("v", index) {
 			t.Fatalf("caught-up node: Get(k%d) = %q, %v, %v", index, value, ok, err)
 		}
+	}
+}
+
+func TestAddAndRemoveNodesOverRESP(t *testing.T) {
+	c := &testCluster{t: t, raftAddrs: map[raft.NodeID]string{}, clientAddrs: map[raft.NodeID]string{},
+		dir: t.TempDir(), nodes: map[raft.NodeID]*Node{}}
+	for id := raft.NodeID(1); id <= 4; id++ {
+		c.ids = append(c.ids, id)
+		c.raftAddrs[id], c.clientAddrs[id] = freeAddr(t), freeAddr(t)
+	}
+	start := func(id raft.NodeID, join bool, raftAddrs, clientAddrs map[raft.NodeID]string) {
+		t.Helper()
+		node, err := Start(Config{ID: id, RaftAddrs: raftAddrs, ClientAddrs: clientAddrs,
+			RaftListen: c.raftAddrs[id], ClientListen: c.clientAddrs[id], Join: join,
+			DataDir: filepath.Join(c.dir, fmt.Sprint(id)), TickInterval: 5 * time.Millisecond,
+			Logf: func(string, ...any) {}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		c.nodes[id] = node
+	}
+	t.Cleanup(func() {
+		for id := range c.nodes {
+			c.stop(id)
+		}
+	})
+	// The original cluster knows only nodes 1-3.
+	original := func(m map[raft.NodeID]string) map[raft.NodeID]string {
+		return map[raft.NodeID]string{1: m[1], 2: m[2], 3: m[3]}
+	}
+	for id := raft.NodeID(1); id <= 3; id++ {
+		start(id, false, original(c.raftAddrs), original(c.clientAddrs))
+	}
+	any := c.clientAddrs[1]
+	if reply := doFollowingRedirects(t, any, "SET", "before", "join"); reply != "+OK" {
+		t.Fatalf("SET = %q", reply)
+	}
+	// Node 4 starts outside the group and is added.
+	start(4, true, c.raftAddrs, c.clientAddrs)
+	if reply := doFollowingRedirects(t, any, "CLUSTER", "ADD", "4", c.raftAddrs[4], c.clientAddrs[4]); reply != "+OK" {
+		t.Fatalf("CLUSTER ADD = %q", reply)
+	}
+	waitVoters := func(id raft.NodeID, want []raft.NodeID) {
+		t.Helper()
+		deadline := time.Now().Add(5 * time.Second)
+		for !slices.Equal(c.nodes[id].Raft().Status().Voters, want) {
+			if time.Now().After(deadline) {
+				t.Fatalf("node %d voters = %v, want %v", id, c.nodes[id].Raft().Status().Voters, want)
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+	}
+	waitVoters(4, []raft.NodeID{1, 2, 3, 4}) // promoted once caught up
+	if value, ok, _ := c.nodes[4].machine.Get([]byte("before")); !ok || string(value) != "join" {
+		t.Fatalf("new node's copy: %q, %v", value, ok)
+	}
+	if reply := doFollowingRedirects(t, any, "CLUSTER", "MEMBERS"); !strings.Contains(reply, "4 voter "+c.clientAddrs[4]) &&
+		!strings.Contains(reply, "4 leader "+c.clientAddrs[4]) {
+		t.Fatalf("CLUSTER MEMBERS = %q, want node 4 listed with its address", reply)
+	}
+
+	// Remove node 1; the other three keep serving.
+	if reply := doFollowingRedirects(t, c.clientAddrs[2], "CLUSTER", "REMOVE", "1"); reply != "+OK" {
+		t.Fatalf("CLUSTER REMOVE = %q", reply)
+	}
+	waitVoters(4, []raft.NodeID{2, 3, 4})
+	c.stop(1)
+	if reply := doFollowingRedirects(t, c.clientAddrs[4], "SET", "after", "remove"); reply != "+OK" {
+		t.Fatalf("SET after removing node 1 = %q", reply)
+	}
+	// Restart node 4 with flags that do not even mention it as a member:
+	// its saved log and stored addresses say it is one.
+	c.stop(4)
+	start(4, true, c.raftAddrs, c.clientAddrs)
+	waitVoters(4, []raft.NodeID{2, 3, 4})
+	if reply := doFollowingRedirects(t, c.clientAddrs[4], "GET", "after"); reply != "$remove" {
+		t.Fatalf("GET after restarting the new node = %q", reply)
 	}
 }

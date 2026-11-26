@@ -32,7 +32,7 @@ func TestFollowerInstallsSnapshotAndKeepsAMatchingSuffix(t *testing.T) {
 	node := newNode(t, 1, 1, 2, 3)
 	node.log, node.term = logOf(1, 1, 2, 2, 2), 2
 	node.Ready()
-	node.Step(Message{Type: MsgSnapshot, From: 2, To: 1, Term: 3, Snapshot: &Snapshot{Index: 4, Term: 2, Data: []byte("state")}})
+	node.Step(Message{Type: MsgSnapshot, From: 2, To: 1, Term: 3, Snapshot: &Snapshot{Index: 4, Term: 2, Voters: []NodeID{1, 2, 3}, Data: []byte("state")}})
 	rd := node.Ready()
 	if rd.Snapshot == nil || string(rd.Snapshot.Data) != "state" {
 		t.Fatalf("Ready.Snapshot = %+v, want the snapshot to restore", rd.Snapshot)
@@ -51,7 +51,7 @@ func TestFollowerInstallsSnapshotAndKeepsAMatchingSuffix(t *testing.T) {
 func TestFollowerReplacesItsLogWhenTheSnapshotDisagrees(t *testing.T) {
 	node := newNode(t, 1, 1, 2, 3)
 	node.log, node.term = logOf(1, 1, 1), 1
-	node.Step(Message{Type: MsgSnapshot, From: 2, To: 1, Term: 3, Snapshot: &Snapshot{Index: 5, Term: 3}})
+	node.Step(Message{Type: MsgSnapshot, From: 2, To: 1, Term: 3, Snapshot: &Snapshot{Index: 5, Term: 3, Voters: []NodeID{1, 2, 3}}})
 	if rd := node.Ready(); rd.Snapshot == nil || len(rd.Entries) != 0 || node.lastIndex() != 5 {
 		t.Fatalf("after a snapshot past the log: entries %+v, last %d; want an empty log at 5", rd.Entries, node.lastIndex())
 	}
@@ -62,7 +62,7 @@ func TestOldSnapshotIsIgnored(t *testing.T) {
 	appendTo(t, node, 1, 0, 0, logOf(1, 1, 1))
 	node.Step(Message{Type: MsgAppendEntries, From: 2, To: 1, Term: 1, PrevLogIndex: 3, PrevLogTerm: 1, Commit: 3})
 	node.Ready()
-	node.Step(Message{Type: MsgSnapshot, From: 2, To: 1, Term: 1, Snapshot: &Snapshot{Index: 2, Term: 1}})
+	node.Step(Message{Type: MsgSnapshot, From: 2, To: 1, Term: 1, Snapshot: &Snapshot{Index: 2, Term: 1, Voters: []NodeID{1, 2, 3}}})
 	if rd := node.Ready(); rd.Snapshot != nil || node.lastIndex() != 3 {
 		t.Fatalf("a snapshot behind the commit index was installed: %+v", rd.Snapshot)
 	}

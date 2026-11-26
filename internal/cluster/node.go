@@ -12,10 +12,12 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"maps"
 	"net"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -49,12 +51,19 @@ type Config struct {
 	// SnapshotEvery is how many applied entries trigger a snapshot and log
 	// compaction (default raftnode.DefaultSnapshotEvery).
 	SnapshotEvery uint64
-	Logf          func(format string, args ...any)
+	// Join starts this node outside the group: it waits, without starting
+	// elections, until a member runs CLUSTER ADD for it. RaftAddrs and
+	// ClientAddrs must still list it and at least the current members.
+	Join bool
+	Logf func(format string, args ...any)
 }
 
 // Node is a running cluster node.
 type Node struct {
-	config    Config
+	config Config
+	// addrs is the live address book: the flags, then the addresses stored
+	// by membership changes, updated as changes are saved and applied.
+	addrs     *addressBook
 	machine   *kv.Machine
 	transport *transport.Transport
 	raft      *raftnode.Node
@@ -100,13 +109,31 @@ func Start(config Config) (n *Node, err error) {
 		return nil, err
 	}
 
+	n.addrs = newAddressBook(config.RaftAddrs, config.ClientAddrs)
+	stored, err := n.machine.Members()
+	if err != nil {
+		return nil, err
+	}
+	for id, context := range stored {
+		if raftAddr, clientAddr, ok := kv.ParseMemberContext(context); ok {
+			n.addrs.set(id, raftAddr, clientAddr)
+		}
+	}
+
 	var raftNode atomic.Pointer[raftnode.Node]
 	peers := make(map[raft.NodeID]string)
-	ids := make([]raft.NodeID, 0, len(config.RaftAddrs))
-	for id, addr := range config.RaftAddrs {
-		ids = append(ids, id)
+	for id, addr := range n.addrs.raftAddrs() {
 		if id != config.ID {
 			peers[id] = addr
+		}
+	}
+	// The initial voters: every listed node, or (joining) every listed node
+	// but this one. After a restart the members saved in the Raft log and
+	// snapshot take precedence.
+	var ids []raft.NodeID
+	for id := range config.RaftAddrs {
+		if !config.Join || id != config.ID {
+			ids = append(ids, id)
 		}
 	}
 	n.transport, err = transport.Start(transport.Config{
@@ -124,6 +151,24 @@ func Start(config Config) (n *Node, err error) {
 		ID: config.ID, Peers: ids, Dir: filepath.Join(config.DataDir, "raft"),
 		TickInterval: config.TickInterval, Transport: n.transport.Group(0), StateMachine: n.machine,
 		SnapshotEvery: config.SnapshotEvery,
+		OnConfChange: func(change raft.ConfChange, committed bool) {
+			switch {
+			case change.Type == raft.ConfRemove && committed:
+				if change.Node != config.ID {
+					n.transport.RemovePeer(change.Node)
+					n.addrs.remove(change.Node)
+				}
+			case change.Type != raft.ConfRemove:
+				// Reachable as soon as the change is in the log: the leader
+				// replicates to a new learner before the change commits.
+				if raftAddr, clientAddr, ok := kv.ParseMemberContext(change.Context); ok {
+					n.addrs.set(change.Node, raftAddr, clientAddr)
+					if change.Node != config.ID {
+						n.transport.SetPeer(change.Node, raftAddr)
+					}
+				}
+			}
+		},
 	})
 	if err != nil {
 		return nil, err
@@ -134,7 +179,7 @@ func Start(config Config) (n *Node, err error) {
 	if err != nil {
 		return nil, err
 	}
-	n.server = server.New(kv.NewStore(n.raft, n.machine, config.ClientAddrs), server.DefaultConfig)
+	n.server = server.New(kv.NewStore(n.raft, n.machine, n.addrs.clientAddr), server.DefaultConfig)
 	go func() { n.served <- n.server.Serve(n.listener) }()
 	return n, nil
 }
@@ -214,4 +259,42 @@ func ParseAddrs(text string) (map[raft.NodeID]string, error) {
 		addrs[raft.NodeID(id)] = addr
 	}
 	return addrs, nil
+}
+
+// addressBook maps node IDs to their Raft and client addresses. It is
+// updated from the Raft loop and read by client goroutines.
+type addressBook struct {
+	mu      sync.RWMutex
+	raft    map[raft.NodeID]string
+	clients map[raft.NodeID]string
+}
+
+func newAddressBook(raftAddrs, clientAddrs map[raft.NodeID]string) *addressBook {
+	return &addressBook{raft: maps.Clone(raftAddrs), clients: maps.Clone(clientAddrs)}
+}
+
+func (b *addressBook) set(id raft.NodeID, raftAddr, clientAddr string) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.raft[id], b.clients[id] = raftAddr, clientAddr
+}
+
+func (b *addressBook) remove(id raft.NodeID) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	delete(b.raft, id)
+	delete(b.clients, id)
+}
+
+func (b *addressBook) clientAddr(id raft.NodeID) (string, bool) {
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	addr, ok := b.clients[id]
+	return addr, ok
+}
+
+func (b *addressBook) raftAddrs() map[raft.NodeID]string {
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	return maps.Clone(b.raft)
 }

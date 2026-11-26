@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"lsm/internal/raft"
@@ -21,15 +22,74 @@ const DefaultTimeout = 5 * time.Second
 type Store struct {
 	node    *raftnode.Node
 	machine *Machine
-	// clientAddrs maps each node to the address clients reach it at, for
-	// redirects.
-	clientAddrs map[raft.NodeID]string
-	timeout     time.Duration
+	// clientAddr returns the address clients reach a node at, for
+	// redirects; membership changes update it.
+	clientAddr func(raft.NodeID) (string, bool)
+	timeout    time.Duration
 }
 
 // NewStore returns a Store for one node.
-func NewStore(node *raftnode.Node, machine *Machine, clientAddrs map[raft.NodeID]string) *Store {
-	return &Store{node: node, machine: machine, clientAddrs: clientAddrs, timeout: DefaultTimeout}
+func NewStore(node *raftnode.Node, machine *Machine, clientAddr func(raft.NodeID) (string, bool)) *Store {
+	return &Store{node: node, machine: machine, clientAddr: clientAddr, timeout: DefaultTimeout}
+}
+
+// MemberContext is the Context of a membership change: the new node's Raft
+// and client addresses.
+func MemberContext(raftAddr, clientAddr string) []byte {
+	return []byte(raftAddr + "\n" + clientAddr)
+}
+
+// ParseMemberContext splits what MemberContext joined.
+func ParseMemberContext(context []byte) (raftAddr, clientAddr string, ok bool) {
+	raftAddr, clientAddr, ok = strings.Cut(string(context), "\n")
+	return raftAddr, clientAddr, ok && raftAddr != "" && clientAddr != ""
+}
+
+// AddNode adds a node as a learner; the leader promotes it to voter once it
+// has caught up.
+func (s *Store) AddNode(id uint64, raftAddr, clientAddr string) error {
+	return s.changeMembers(raft.ConfChange{Type: raft.ConfAddLearner, Node: raft.NodeID(id),
+		Context: MemberContext(raftAddr, clientAddr)})
+}
+
+// RemoveNode removes a node from the group.
+func (s *Store) RemoveNode(id uint64) error {
+	return s.changeMembers(raft.ConfChange{Type: raft.ConfRemove, Node: raft.NodeID(id)})
+}
+
+func (s *Store) changeMembers(change raft.ConfChange) error {
+	ctx, cancel := context.WithTimeout(context.Background(), s.timeout)
+	defer cancel()
+	err := s.node.ProposeConfChange(ctx, change)
+	if errors.Is(err, raft.ErrConfChangePending) || errors.Is(err, raft.ErrConfChangeNotReady) {
+		return clientError("TRYAGAIN " + err.Error())
+	}
+	if err != nil && !errors.As(err, new(*raftnode.NotLeaderError)) && !errors.Is(err, context.DeadlineExceeded) &&
+		!errors.Is(err, raftnode.ErrProposalDropped) && !errors.Is(err, raftnode.ErrStopped) {
+		return clientError("ERR " + err.Error())
+	}
+	return s.translate(err)
+}
+
+// Members describes the group as this node sees it: one "id role address"
+// line per member.
+func (s *Store) Members() string {
+	status := s.node.Status()
+	var out strings.Builder
+	for _, group := range []struct {
+		role string
+		ids  []raft.NodeID
+	}{{"voter", status.Voters}, {"learner", status.Learners}} {
+		for _, id := range group.ids {
+			addr, _ := s.clientAddr(id)
+			role := group.role
+			if id == status.Leader {
+				role = "leader"
+			}
+			fmt.Fprintf(&out, "%d %s %s\r\n", id, role, addr)
+		}
+	}
+	return out.String()
 }
 
 // Put writes value under key once a majority has the write.
@@ -74,7 +134,7 @@ func (s *Store) translate(err error) error {
 	case err == nil:
 		return nil
 	case errors.As(err, &notLeader):
-		if addr, ok := s.clientAddrs[notLeader.Leader]; ok && notLeader.Leader != raft.None {
+		if addr, ok := s.clientAddr(notLeader.Leader); ok && notLeader.Leader != raft.None {
 			// redis-cli -c follows MOVED replies to the given address.
 			return clientError("MOVED 0 " + addr)
 		}
@@ -94,7 +154,7 @@ func (s *Store) translate(err error) error {
 // Status describes this node for the STATUS command.
 func (s *Store) Status() string {
 	status := s.node.Status()
-	leaderAddr := s.clientAddrs[status.Leader]
+	leaderAddr, _ := s.clientAddr(status.Leader)
 	return fmt.Sprintf("id:%d\r\nrole:%s\r\nterm:%d\r\nleader:%d\r\nleader_addr:%s\r\n"+
 		"last_index:%d\r\ncommit:%d\r\napplied:%d\r\nmachine_applied:%d\r\n",
 		status.ID, status.State, status.Term, status.Leader, leaderAddr,

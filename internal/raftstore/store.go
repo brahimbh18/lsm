@@ -10,7 +10,9 @@
 //	                       data length (uint32) | data
 //	            The log is replaced from the first entry's index on.
 //	type 2    = hardstate: term (uint64) | vote (uint64) | commit (uint64)
-//	type 3    = snapshot:  index (uint64) | term (uint64)
+//	type 3    = snapshot:  index (uint64) | term (uint64) |
+//	                       voter count (uint32) | voters (uint64 each) |
+//	                       learner count (uint32) | learners (uint64 each)
 //	            The log was compacted up to index; entries after it follow.
 //
 // Opening the file replays every record in order. A torn last record (from a
@@ -177,7 +179,8 @@ func (s *Store) rewrite(rd raft.Ready) error {
 	}
 	switch {
 	case rd.Snapshot != nil:
-		next.Snapshot = raft.Snapshot{Index: rd.Snapshot.Index, Term: rd.Snapshot.Term}
+		next.Snapshot = raft.Snapshot{Index: rd.Snapshot.Index, Term: rd.Snapshot.Term,
+			Voters: rd.Snapshot.Voters, Learners: rd.Snapshot.Learners}
 		next.Entries = append([]raft.Entry(nil), rd.Entries...)
 	default:
 		compacted := *rd.Compacted
@@ -186,7 +189,8 @@ func (s *Store) rewrite(rd raft.Ready) error {
 			return fmt.Errorf("raftstore: compaction to %d outside the saved log", compacted.Index)
 		}
 		next.Entries = append([]raft.Entry(nil), next.Entries[drop:]...)
-		next.Snapshot = raft.Snapshot{Index: compacted.Index, Term: compacted.Term}
+		next.Snapshot = raft.Snapshot{Index: compacted.Index, Term: compacted.Term,
+			Voters: compacted.Voters, Learners: compacted.Learners}
 		if len(rd.Entries) > 0 {
 			var err error
 			if next.Entries, err = replaceFrom(next.Snapshot.Index, next.Entries, rd.Entries); err != nil {
@@ -255,7 +259,34 @@ func encodeEntries(entries []raft.Entry) []byte {
 func encodeSnapshot(snapshot raft.Snapshot) []byte {
 	var body []byte
 	body = binary.BigEndian.AppendUint64(body, snapshot.Index)
-	return binary.BigEndian.AppendUint64(body, snapshot.Term)
+	body = binary.BigEndian.AppendUint64(body, snapshot.Term)
+	body = appendNodes(body, snapshot.Voters)
+	return appendNodes(body, snapshot.Learners)
+}
+
+func appendNodes(body []byte, nodes []raft.NodeID) []byte {
+	body = binary.BigEndian.AppendUint32(body, uint32(len(nodes)))
+	for _, id := range nodes {
+		body = binary.BigEndian.AppendUint64(body, uint64(id))
+	}
+	return body
+}
+
+// readNodes parses what appendNodes wrote and returns the rest.
+func readNodes(body []byte) ([]raft.NodeID, []byte, error) {
+	if len(body) < 4 {
+		return nil, nil, errors.New("short node list")
+	}
+	count := binary.BigEndian.Uint32(body[0:4])
+	body = body[4:]
+	if uint64(len(body)) < uint64(count)*8 {
+		return nil, nil, errors.New("short node list")
+	}
+	nodes := make([]raft.NodeID, count)
+	for index := range nodes {
+		nodes[index] = raft.NodeID(binary.BigEndian.Uint64(body[index*8:]))
+	}
+	return nodes, body[count*8:], nil
 }
 
 func encodeHardState(hardState raft.HardState) []byte {
@@ -328,10 +359,22 @@ func apply(state *State, recordType byte, body []byte) error {
 		}
 		return nil
 	case typeSnapshot:
-		if len(body) != 16 {
-			return fmt.Errorf("snapshot record has %d bytes, want 16", len(body))
+		if len(body) < 16 {
+			return fmt.Errorf("snapshot record has %d bytes", len(body))
 		}
-		state.Snapshot = raft.Snapshot{Index: binary.BigEndian.Uint64(body[0:8]), Term: binary.BigEndian.Uint64(body[8:16])}
+		snapshot := raft.Snapshot{Index: binary.BigEndian.Uint64(body[0:8]), Term: binary.BigEndian.Uint64(body[8:16])}
+		var err error
+		rest := body[16:]
+		if snapshot.Voters, rest, err = readNodes(rest); err != nil {
+			return err
+		}
+		if snapshot.Learners, rest, err = readNodes(rest); err != nil {
+			return err
+		}
+		if len(rest) != 0 {
+			return errors.New("trailing bytes in snapshot record")
+		}
+		state.Snapshot = snapshot
 		state.Entries = nil
 		return nil
 	case typeEntries:

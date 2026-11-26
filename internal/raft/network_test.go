@@ -39,7 +39,8 @@ func (s *memoryStorage) save(rd Ready) error {
 			return fmt.Errorf("compaction to %d past the %d saved entries", rd.Compacted.Index, len(s.entries))
 		}
 		s.entries = slices.Clone(s.entries[drop:])
-		s.snapshot = Snapshot{Index: rd.Compacted.Index, Term: rd.Compacted.Term, Data: s.pendingData}
+		s.snapshot = Snapshot{Index: rd.Compacted.Index, Term: rd.Compacted.Term,
+			Voters: rd.Compacted.Voters, Learners: rd.Compacted.Learners, Data: s.pendingData}
 	}
 	if len(rd.Entries) > 0 {
 		first := rd.Entries[0].Index
@@ -76,6 +77,9 @@ type network struct {
 	nodes map[NodeID]*Raft
 	ids   []NodeID
 	rand  *rand.Rand
+	// voters is the initial voter list every node starts with (all ids
+	// unless set by newNetworkWithVoters).
+	voters []NodeID
 
 	// storage is each node's simulated disk; down marks crashed nodes.
 	storage map[NodeID]*memoryStorage
@@ -106,6 +110,13 @@ type network struct {
 
 func newNetwork(t *testing.T, size int, seed int64) *network {
 	t.Helper()
+	return newNetworkWithVoters(t, size, nil, seed)
+}
+
+// newNetworkWithVoters creates size nodes of which only voters (or all, if
+// nil) form the initial group; the others wait to be added.
+func newNetworkWithVoters(t *testing.T, size int, voters []NodeID, seed int64) *network {
+	t.Helper()
 	ids := make([]NodeID, size)
 	for index := range ids {
 		ids[index] = NodeID(index + 1)
@@ -117,6 +128,10 @@ func newNetwork(t *testing.T, size int, seed int64) *network {
 		storage: make(map[NodeID]*memoryStorage), down: make(map[NodeID]bool),
 		applied: make(map[NodeID][]Entry), appliedNext: make(map[NodeID]uint64),
 		machines: make(map[NodeID][]string), sent: make(map[MessageType]int),
+	}
+	nw.voters = voters
+	if nw.voters == nil {
+		nw.voters = ids
 	}
 	for _, id := range ids {
 		nw.storage[id] = &memoryStorage{}
@@ -130,9 +145,10 @@ func (nw *network) start(id NodeID) {
 	nw.t.Helper()
 	storage := nw.storage[id]
 	node, err := New(Config{
-		ID: id, Peers: nw.ids, ElectionTick: 10, HeartbeatTick: 1,
-		Rand:      rand.New(rand.NewSource(nw.rand.Int63())),
-		Snapshot:  Snapshot{Index: storage.snapshot.Index, Term: storage.snapshot.Term},
+		ID: id, Peers: nw.voters, ElectionTick: 10, HeartbeatTick: 1,
+		Rand: rand.New(rand.NewSource(nw.rand.Int63())),
+		Snapshot: Snapshot{Index: storage.snapshot.Index, Term: storage.snapshot.Term,
+			Voters: storage.snapshot.Voters, Learners: storage.snapshot.Learners},
 		HardState: storage.hardState, Entries: slices.Clone(storage.entries),
 		Applied: storage.snapshot.Index,
 	})
@@ -235,7 +251,7 @@ func (nw *network) collect() {
 			if m.Type == MsgSnapshot {
 				// Attach the saved snapshot's data, as the runtime does.
 				saved := nw.storage[id].snapshot
-				m.Snapshot = &Snapshot{Index: saved.Index, Term: saved.Term, Data: saved.Data}
+				m.Snapshot = &saved
 			}
 			nw.inflight = append(nw.inflight, m)
 		}

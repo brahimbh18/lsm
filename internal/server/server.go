@@ -5,6 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -17,6 +19,17 @@ type Store interface {
 	Put(key, value []byte) error
 	Get(key []byte) ([]byte, bool, error)
 	Delete(key []byte) error
+}
+
+// ClusterAdmin is implemented by stores that manage cluster membership:
+//
+//	CLUSTER ADD <id> <raft addr> <client addr>   add a node (as a learner, promoted when caught up)
+//	CLUSTER REMOVE <id>                          remove a node
+//	CLUSTER MEMBERS                              "id role address" per member
+type ClusterAdmin interface {
+	AddNode(id uint64, raftAddr, clientAddr string) error
+	RemoveNode(id uint64) error
+	Members() string
 }
 
 // StatusReporter is implemented by stores that can describe themselves; the
@@ -196,6 +209,8 @@ func (s *Server) serveConn(conn net.Conn) {
 func (s *Server) dispatch(cmd protocol.Command, out []byte) ([]byte, bool) {
 	name := string(cmd.Name)
 	switch name {
+	case "CLUSTER":
+		return s.cluster(cmd, out), false
 	case "STATUS":
 		reporter, ok := s.store.(StatusReporter)
 		if !ok {
@@ -244,6 +259,45 @@ func (s *Server) dispatch(cmd protocol.Command, out []byte) ([]byte, bool) {
 		return protocol.Integer(out, 1), false
 	default:
 		return protocol.Error(out, []byte(fmt.Sprintf("ERR unknown command '%s'", name))), false
+	}
+}
+
+// cluster runs a CLUSTER subcommand.
+func (s *Server) cluster(cmd protocol.Command, out []byte) []byte {
+	admin, ok := s.store.(ClusterAdmin)
+	if !ok {
+		return protocol.Error(out, []byte("ERR CLUSTER is not available on this server"))
+	}
+	if len(cmd.Args) == 0 {
+		return wrongArgs(out, "CLUSTER")
+	}
+	parseID := func(arg []byte) (uint64, bool) {
+		id, err := strconv.ParseUint(string(arg), 10, 64)
+		return id, err == nil && id > 0
+	}
+	switch sub := strings.ToUpper(string(cmd.Args[0])); {
+	case sub == "MEMBERS" && len(cmd.Args) == 1:
+		return protocol.Bulk(out, []byte(admin.Members()))
+	case sub == "ADD" && len(cmd.Args) == 4:
+		id, ok := parseID(cmd.Args[1])
+		if !ok {
+			return protocol.Error(out, []byte("ERR node ID must be a positive number"))
+		}
+		if err := admin.AddNode(id, string(cmd.Args[2]), string(cmd.Args[3])); err != nil {
+			return storeError(out, err)
+		}
+		return protocol.SimpleString(out, []byte("OK"))
+	case sub == "REMOVE" && len(cmd.Args) == 2:
+		id, ok := parseID(cmd.Args[1])
+		if !ok {
+			return protocol.Error(out, []byte("ERR node ID must be a positive number"))
+		}
+		if err := admin.RemoveNode(id); err != nil {
+			return storeError(out, err)
+		}
+		return protocol.SimpleString(out, []byte("OK"))
+	default:
+		return protocol.Error(out, []byte("ERR usage: CLUSTER ADD <id> <raft addr> <client addr> | CLUSTER REMOVE <id> | CLUSTER MEMBERS"))
 	}
 }
 

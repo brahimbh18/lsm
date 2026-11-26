@@ -23,7 +23,8 @@ func TestCodecRoundTrip(t *testing.T) {
 			Entries: []raft.Entry{{Index: 40, Term: 7, Type: raft.EntryNoop}, {Index: 41, Term: 7, Data: []byte("SET a 1")}}},
 		{Type: raft.MsgAppendEntriesResponse, From: 3, To: 1, Term: 7, Success: true, MatchIndex: 41, ReadSeq: 9},
 		{Type: raft.MsgAppendEntriesResponse, From: 3, To: 1, Term: 7, PrevLogIndex: 39, ConflictTerm: 5, ConflictIndex: 30},
-		{Type: raft.MsgSnapshot, From: 1, To: 2, Term: 8, Snapshot: &raft.Snapshot{Index: 500, Term: 7, Data: []byte("state machine")}},
+		{Type: raft.MsgSnapshot, From: 1, To: 2, Term: 8, Snapshot: &raft.Snapshot{Index: 500, Term: 7,
+			Voters: []raft.NodeID{1, 2, 3}, Learners: []raft.NodeID{4}, Data: []byte("state machine")}},
 	}
 	for _, want := range messages {
 		group, got, err := decodeMessage(encodeMessage(nil, 42, want))

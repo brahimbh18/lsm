@@ -13,9 +13,10 @@ import (
 )
 
 // The state machine's latest snapshot is kept in one file next to the Raft
-// log: index (u64) | term (u64) | CRC-32C of data (u32) | data. It is written
-// before the Raft log drops the entries it replaces, so after any crash the
-// file covers at least everything the log no longer has.
+// log: index (u64) | term (u64) | voter count (u32) | voters (u64 each) |
+// learner count (u32) | learners (u64 each) | CRC-32C of data (u32) | data.
+// It is written before the Raft log drops the entries it replaces, so after
+// any crash the file covers at least everything the log no longer has.
 const snapshotFileName = "snapshot"
 
 var crcTable = crc32.MakeTable(crc32.Castagnoli)
@@ -23,9 +24,15 @@ var crcTable = crc32.MakeTable(crc32.Castagnoli)
 // writeSnapshot replaces the snapshot file atomically: write a temporary
 // file, fsync, rename, fsync the directory.
 func writeSnapshot(dir string, snapshot raft.Snapshot) error {
-	buf := make([]byte, 0, 20+len(snapshot.Data))
+	buf := make([]byte, 0, 32+len(snapshot.Data))
 	buf = binary.BigEndian.AppendUint64(buf, snapshot.Index)
 	buf = binary.BigEndian.AppendUint64(buf, snapshot.Term)
+	for _, nodes := range [][]raft.NodeID{snapshot.Voters, snapshot.Learners} {
+		buf = binary.BigEndian.AppendUint32(buf, uint32(len(nodes)))
+		for _, id := range nodes {
+			buf = binary.BigEndian.AppendUint64(buf, uint64(id))
+		}
+	}
 	buf = binary.BigEndian.AppendUint32(buf, crc32.Checksum(snapshot.Data, crcTable))
 	buf = append(buf, snapshot.Data...)
 	path := filepath.Join(dir, snapshotFileName)
@@ -58,15 +65,31 @@ func readSnapshot(dir string) (raft.Snapshot, error) {
 	if err != nil {
 		return raft.Snapshot{}, err
 	}
-	if len(data) < 20 {
-		return raft.Snapshot{}, fmt.Errorf("raftnode: snapshot file is %d bytes", len(data))
+	short := fmt.Errorf("raftnode: snapshot file is truncated (%d bytes)", len(data))
+	if len(data) < 16 {
+		return raft.Snapshot{}, short
 	}
-	snapshot := raft.Snapshot{
-		Index: binary.BigEndian.Uint64(data[0:8]),
-		Term:  binary.BigEndian.Uint64(data[8:16]),
-		Data:  data[20:],
+	snapshot := raft.Snapshot{Index: binary.BigEndian.Uint64(data[0:8]), Term: binary.BigEndian.Uint64(data[8:16])}
+	rest := data[16:]
+	for _, nodes := range []*[]raft.NodeID{&snapshot.Voters, &snapshot.Learners} {
+		if len(rest) < 4 {
+			return raft.Snapshot{}, short
+		}
+		count := binary.BigEndian.Uint32(rest[0:4])
+		rest = rest[4:]
+		if uint64(len(rest)) < uint64(count)*8 {
+			return raft.Snapshot{}, short
+		}
+		for index := range count {
+			*nodes = append(*nodes, raft.NodeID(binary.BigEndian.Uint64(rest[index*8:])))
+		}
+		rest = rest[count*8:]
 	}
-	if crc32.Checksum(snapshot.Data, crcTable) != binary.BigEndian.Uint32(data[16:20]) {
+	if len(rest) < 4 {
+		return raft.Snapshot{}, short
+	}
+	snapshot.Data = rest[4:]
+	if crc32.Checksum(snapshot.Data, crcTable) != binary.BigEndian.Uint32(rest[0:4]) {
 		return raft.Snapshot{}, errors.New("raftnode: snapshot file checksum mismatch")
 	}
 	return snapshot, nil

@@ -67,6 +67,9 @@ const (
 	// EntryNoop is the empty entry a new leader appends at the start of its
 	// term. The state machine must skip it (but still count it as applied).
 	EntryNoop
+	// EntryConfChange carries an encoded ConfChange. Raft applies it itself;
+	// the state machine skips it (but counts it as applied).
+	EntryConfChange
 )
 
 // Entry is one record in the replicated log. Index starts at 1 and has no
@@ -87,7 +90,11 @@ type Entry struct {
 type Snapshot struct {
 	Index uint64
 	Term  uint64
-	Data  []byte
+	// Voters and Learners are the group's members as of Index (the log
+	// entries that changed them may be compacted away).
+	Voters   []NodeID
+	Learners []NodeID
+	Data     []byte
 }
 
 // Message is one RPC request or response between two nodes. Every message

@@ -97,6 +97,11 @@ type Config struct {
 	// SnapshotEvery is how many entries may be applied after the last
 	// snapshot before the next one (default DefaultSnapshotEvery).
 	SnapshotEvery uint64
+	// OnConfChange, if set, is told about every membership change: first
+	// when its entry is saved (committed false: the change is already in
+	// effect, so the leader must be able to reach a new node), then when it
+	// is applied (committed true). It runs on the node's loop.
+	OnConfChange func(change raft.ConfChange, committed bool)
 }
 
 // Node is a running Raft node.
@@ -107,6 +112,7 @@ type Node struct {
 	machine   StateMachine
 	tick      time.Duration
 	dir       string
+	onConf    func(raft.ConfChange, bool)
 	// snapshot is the latest snapshot (with data), sent to followers that
 	// need entries the log no longer has.
 	snapshot      raft.Snapshot
@@ -135,8 +141,9 @@ type Node struct {
 }
 
 type proposal struct {
-	data  []byte
-	reply chan proposeResult
+	data   []byte
+	change *raft.ConfChange // a membership change instead of data
+	reply  chan proposeResult
 }
 
 type proposeResult struct {
@@ -207,6 +214,7 @@ func Start(cfg Config) (*Node, error) {
 	n := &Node{
 		raft: core, store: store, transport: cfg.Transport, machine: cfg.StateMachine,
 		tick: cfg.TickInterval, dir: cfg.Dir, snapshot: snapshot, snapshotEvery: cfg.SnapshotEvery,
+		onConf:      cfg.OnConfChange,
 		inbox:       make(chan raft.Message, inboxSize),
 		proposals:   make(chan proposal),
 		reads:       make(chan chan error),
@@ -217,6 +225,8 @@ func Start(cfg Config) (*Node, error) {
 		readWaiters: make(map[uint64]chan error),
 	}
 	n.status = core.Status()
+	// Changes in the saved log are in effect again after a restart.
+	n.notifyConf(state.Entries, false)
 	go n.run()
 	return n, nil
 }
@@ -230,15 +240,27 @@ func (n *Node) Step(m raft.Message) {
 	}
 }
 
+// ProposeConfChange proposes a membership change and returns once it is
+// applied on this node. Errors are as for Propose, plus raft's
+// ErrConfChangePending and ErrConfChangeNotReady (retry shortly).
+func (n *Node) ProposeConfChange(ctx context.Context, change raft.ConfChange) error {
+	return n.submit(ctx, proposal{change: &change})
+}
+
 // Propose replicates data and returns once it is committed and applied by
 // this node's state machine. It fails with *NotLeaderError on a follower,
 // ErrProposalDropped if a new leader overwrote the entry, ErrStopped if the
 // node stops, or ctx's error. After a ctx error the entry may still commit
 // later.
 func (n *Node) Propose(ctx context.Context, data []byte) error {
+	return n.submit(ctx, proposal{data: data})
+}
+
+func (n *Node) submit(ctx context.Context, p proposal) error {
 	reply := make(chan proposeResult, 1)
+	p.reply = reply
 	select {
-	case n.proposals <- proposal{data: data, reply: reply}:
+	case n.proposals <- p:
 	case <-n.done:
 		return ErrStopped
 	case <-ctx.Done():
@@ -359,9 +381,19 @@ func (n *Node) run() {
 
 // propose hands a proposal to the core and registers its waiter.
 func (n *Node) propose(p proposal) {
-	index, err := n.raft.Propose(p.data)
-	if err != nil {
+	var index uint64
+	var err error
+	if p.change != nil {
+		index, err = n.raft.ProposeConfChange(*p.change)
+	} else {
+		index, err = n.raft.Propose(p.data)
+	}
+	if errors.Is(err, raft.ErrNotLeader) {
 		p.reply <- proposeResult{err: &NotLeaderError{Leader: n.raft.Status().Leader}}
+		return
+	}
+	if err != nil {
+		p.reply <- proposeResult{err: err}
 		return
 	}
 	w := waiter{term: n.raft.Status().Term, done: make(chan error, 1)}
@@ -384,6 +416,7 @@ func (n *Node) handleReady() error {
 		if err := n.store.Save(rd); err != nil {
 			return fmt.Errorf("raftnode: save: %w", err)
 		}
+		n.notifyConf(rd.Entries, false)
 		for index, m := range rd.Messages {
 			if m.Type == raft.MsgSnapshot {
 				// The core sends only the position; attach the data.
@@ -405,6 +438,7 @@ func (n *Node) handleReady() error {
 				return fmt.Errorf("raftnode: apply: %w", err)
 			}
 			n.applied = rd.CommittedEntries[len(rd.CommittedEntries)-1].Index
+			n.notifyConf(rd.CommittedEntries, true)
 			n.resolve(rd.CommittedEntries)
 		}
 		for _, state := range rd.ReadStates {
@@ -442,12 +476,27 @@ func (n *Node) maybeSnapshot() error {
 	if err != nil {
 		return err
 	}
-	snapshot := raft.Snapshot{Index: position.Index, Term: position.Term, Data: data}
+	snapshot := position // index, term, and the members as of index
+	snapshot.Data = data
 	if err := writeSnapshot(n.dir, snapshot); err != nil {
 		return fmt.Errorf("raftnode: save snapshot: %w", err)
 	}
 	n.snapshot = snapshot
 	return nil
+}
+
+// notifyConf tells OnConfChange about the membership changes in entries.
+func (n *Node) notifyConf(entries []raft.Entry, committed bool) {
+	if n.onConf == nil {
+		return
+	}
+	for _, entry := range entries {
+		if entry.Type == raft.EntryConfChange {
+			if change, err := raft.DecodeConfChange(entry.Data); err == nil {
+				n.onConf(change, committed)
+			}
+		}
+	}
 }
 
 // releaseReads answers confirmed reads whose index has been applied.

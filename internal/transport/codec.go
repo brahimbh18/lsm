@@ -18,7 +18,8 @@ var errShort = errors.New("transport: message too short")
 //	prevLogIndex u64 | prevLogTerm u64 | commit u64 | matchIndex u64 |
 //	conflictTerm u64 | conflictIndex u64 | readSeq u64 |
 //	entry count u32 | entries (index u64, term u64, type u8, data length u32, data) |
-//	snapshot present u8 | if 1: index u64, term u64, data length u32, data
+//	snapshot present u8 | if 1: index u64, term u64, voter count u32, voters u64…,
+//	                            learner count u32, learners u64…, data length u32, data
 //
 // All integers are big-endian.
 func encodeMessage(dst []byte, group uint64, m raft.Message) []byte {
@@ -53,6 +54,12 @@ func encodeMessage(dst []byte, group uint64, m raft.Message) []byte {
 	dst = append(dst, 1)
 	dst = be.AppendUint64(dst, m.Snapshot.Index)
 	dst = be.AppendUint64(dst, m.Snapshot.Term)
+	for _, nodes := range [][]raft.NodeID{m.Snapshot.Voters, m.Snapshot.Learners} {
+		dst = be.AppendUint32(dst, uint32(len(nodes)))
+		for _, id := range nodes {
+			dst = be.AppendUint64(dst, uint64(id))
+		}
+	}
 	dst = be.AppendUint32(dst, uint32(len(m.Snapshot.Data)))
 	return append(dst, m.Snapshot.Data...)
 }
@@ -115,6 +122,15 @@ func decodeMessage(payload []byte) (uint64, raft.Message, error) {
 	}
 	if d.u8() == 1 {
 		m.Snapshot = &raft.Snapshot{Index: d.u64(), Term: d.u64()}
+		for _, nodes := range []*[]raft.NodeID{&m.Snapshot.Voters, &m.Snapshot.Learners} {
+			count := d.u32()
+			if d.err == nil && int64(count)*8 > int64(len(payload)) {
+				return 0, raft.Message{}, errShort
+			}
+			for range count {
+				*nodes = append(*nodes, raft.NodeID(d.u64()))
+			}
+		}
 		m.Snapshot.Data = d.bytes(len(payload))
 	}
 	if d.err != nil {

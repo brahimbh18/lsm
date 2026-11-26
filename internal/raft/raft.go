@@ -17,7 +17,8 @@
 // Implemented so far: leader election (step 1), log replication (step 2),
 // commitment with the election restriction (step 3), persistence with
 // restart from saved state (step 4), log compaction with snapshots (step 5),
-// PreVote (step 6), and linearizable reads with ReadIndex (step 10).
+// PreVote (step 6), linearizable reads with ReadIndex (step 10), and
+// single-server membership changes with learners (step 11).
 package raft
 
 import (
@@ -70,7 +71,11 @@ func (s State) String() string {
 type Config struct {
 	// ID is this node's ID; it must not be None.
 	ID NodeID
-	// Peers lists every voting member of the group, including ID.
+	// Peers lists the group's initial voters. A node joining an existing
+	// group is not among them: it waits, without starting elections, until
+	// a leader adds it (it then learns the current members from the log or
+	// a snapshot). After a restart, members saved in the snapshot and log
+	// take precedence.
 	Peers []NodeID
 	// ElectionTick is the base election timeout in ticks. Each timeout is
 	// drawn at random from [ElectionTick, 2*ElectionTick).
@@ -153,6 +158,8 @@ type Status struct {
 	State     State
 	Term      uint64
 	Leader    NodeID
+	Voters    []NodeID
+	Learners  []NodeID
 	LastIndex uint64
 	Commit    uint64
 	Applied   uint64
@@ -162,8 +169,17 @@ type Status struct {
 
 // Raft is one node's Raft state machine.
 type Raft struct {
-	id    NodeID
-	peers []NodeID
+	id NodeID
+	// voters and learners (sorted) are the current members: the latest
+	// configuration in the log, committed or not. snapVoters and
+	// snapLearners are the members as of the compaction point.
+	voters       []NodeID
+	learners     []NodeID
+	snapVoters   []NodeID
+	snapLearners []NodeID
+	// pendingConfIndex is the index of the latest membership change in the
+	// log; another may be proposed only once it has committed.
+	pendingConfIndex uint64
 
 	// Persistent state on every node (paper figure 2). From step 4 on, both
 	// must be saved to disk before the node answers any message.
@@ -262,9 +278,6 @@ func New(config Config) (*Raft, error) {
 		}
 		seen[peer] = true
 	}
-	if !seen[config.ID] {
-		return nil, fmt.Errorf("raft: Peers must include ID %d", config.ID)
-	}
 	random := config.Rand
 	if random == nil {
 		random = rand.New(rand.NewSource(int64(config.ID)))
@@ -275,7 +288,7 @@ func New(config Config) (*Raft, error) {
 	}
 	r := &Raft{
 		id:            config.ID,
-		peers:         append([]NodeID(nil), config.Peers...),
+		snapVoters:    slices.Sorted(slices.Values(config.Peers)),
 		electionTick:  config.ElectionTick,
 		heartbeatTick: config.HeartbeatTick,
 		rand:          random,
@@ -314,6 +327,13 @@ func (r *Raft) restore(snapshot Snapshot, hardState HardState, entries []Entry, 
 	r.log = slices.Clone(entries)
 	r.applied = applied
 	r.saved = hardState
+	// Members: the snapshot's (if any, else Config.Peers), then every
+	// change in the saved log.
+	if len(snapshot.Voters) > 0 {
+		r.snapVoters = slices.Sorted(slices.Values(snapshot.Voters))
+		r.snapLearners = slices.Sorted(slices.Values(snapshot.Learners))
+	}
+	r.recomputeConfig()
 	return nil
 }
 
@@ -329,15 +349,18 @@ func (r *Raft) Compact(index uint64) (Snapshot, error) {
 		return Snapshot{}, fmt.Errorf("raft: cannot compact to %d past the applied index %d", index, r.applied)
 	}
 	term := r.termAt(index)
+	r.snapVoters, r.snapLearners = r.configAt(index)
 	r.log = slices.Clone(r.log[index-r.snapIndex:])
 	r.snapIndex, r.snapTerm = index, term
-	r.compacted = &Snapshot{Index: index, Term: term}
+	r.compacted = &Snapshot{Index: index, Term: term,
+		Voters: slices.Clone(r.snapVoters), Learners: slices.Clone(r.snapLearners)}
 	return *r.compacted, nil
 }
 
 // Status reports the node's current role, term, and known leader.
 func (r *Raft) Status() Status {
 	return Status{ID: r.id, State: r.state, Term: r.term, Leader: r.leader,
+		Voters: slices.Clone(r.voters), Learners: slices.Clone(r.learners),
 		LastIndex: r.lastIndex(), Commit: r.commit, Applied: r.applied, SnapshotIndex: r.snapIndex}
 }
 
@@ -410,6 +433,9 @@ func (r *Raft) appendEntry(entry Entry) uint64 {
 	entry.Index = r.lastIndex() + 1
 	r.log = append(r.log, entry)
 	r.markUnsaved(entry.Index)
+	if entry.Type == EntryConfChange {
+		r.recomputeConfig() // a change takes effect when appended
+	}
 	r.match[r.id] = entry.Index
 	// With a single node, the leader alone is a majority.
 	r.maybeCommit()
@@ -459,7 +485,7 @@ func (r *Raft) startRead(id uint64) {
 func (r *Raft) ackReads(peer NodeID, seq uint64) {
 	remaining := r.pendingReads[:0]
 	for _, read := range r.pendingReads {
-		if read.seq <= seq {
+		if read.seq <= seq && r.isVoter(peer) {
 			read.acks[peer] = true
 		}
 		if len(read.acks) >= r.quorum() {
@@ -499,9 +525,9 @@ func (r *Raft) Tick() {
 	}
 	// A follower that hears nothing from a leader, or a candidate whose
 	// election did not finish (for example a split vote), starts over with a
-	// pre-vote.
+	// pre-vote. Learners and nodes not (yet) in the group never do.
 	r.electionElapsed++
-	if r.electionElapsed >= r.electionTimeout {
+	if r.electionElapsed >= r.electionTimeout && r.isVoter(r.id) {
 		r.preCampaign()
 	}
 }
@@ -584,7 +610,7 @@ func (r *Raft) Step(m Message) error {
 //     committed entry (Leader Completeness), and never overwrites one.
 func (r *Raft) handleRequestVote(m Message) {
 	grant := (r.votedFor == None || r.votedFor == m.From) &&
-		r.isUpToDate(m.LastLogIndex, m.LastLogTerm)
+		r.isUpToDate(m.LastLogIndex, m.LastLogTerm) && r.isVoter(m.From)
 	if grant {
 		r.votedFor = m.From
 		// Granting a vote resets our election timer: a candidate we just
@@ -610,8 +636,8 @@ func (r *Raft) handleRequestVoteResponse(m Message) {
 	}
 	r.votes[m.From] = m.Granted
 	granted := 0
-	for _, vote := range r.votes {
-		if vote {
+	for id, vote := range r.votes {
+		if vote && r.isVoter(id) {
 			granted++
 		}
 	}
@@ -682,6 +708,9 @@ func (r *Raft) handleAppendEntries(m Message) {
 		}
 		r.log = append(r.log, m.Entries[index:]...)
 		r.markUnsaved(entry.Index)
+		// The latest change in the log, committed or not, is in effect; a
+		// truncated change is undone.
+		r.recomputeConfig()
 		break
 	}
 	matched := m.PrevLogIndex + uint64(len(m.Entries))
@@ -706,6 +735,9 @@ func (r *Raft) handleSnapshot(m Message) {
 		r.resetElectionTimer()
 	}
 	snapshot := m.Snapshot
+	if snapshot != nil && len(snapshot.Voters) == 0 {
+		panic(fmt.Sprintf("raft: node %d received a snapshot at %d without its members", r.id, snapshot.Index))
+	}
 	if snapshot == nil || snapshot.Index <= r.commit {
 		// We already have (at least) this much committed: nothing to do.
 		r.send(Message{Type: MsgAppendEntriesResponse, To: m.From, Success: true, MatchIndex: r.commit})
@@ -721,6 +753,11 @@ func (r *Raft) handleSnapshot(m Message) {
 	r.snapIndex, r.snapTerm = snapshot.Index, snapshot.Term
 	r.commit = max(r.commit, snapshot.Index)
 	r.applied = snapshot.Index // the state machine is restored from the snapshot
+	if len(snapshot.Voters) > 0 {
+		r.snapVoters = slices.Sorted(slices.Values(snapshot.Voters))
+		r.snapLearners = slices.Sorted(slices.Values(snapshot.Learners))
+	}
+	r.recomputeConfig()
 	installed := *snapshot
 	r.installed = &installed
 	r.compacted = nil
@@ -744,6 +781,11 @@ func (r *Raft) handleAppendEntriesResponse(m Message) {
 		r.next[peer] = max(r.next[peer], m.MatchIndex+1)
 		if r.match[peer] >= r.snapIndex {
 			delete(r.snapshotWait, peer) // a snapshot sent to it has landed
+		}
+		// A learner that has caught up with the commit index is promoted to
+		// voter automatically, when no other change is in progress.
+		if r.isLearner(peer) && r.match[peer] >= r.commit && r.pendingConfIndex <= r.commit {
+			_, _ = r.ProposeConfChange(ConfChange{Type: ConfAddVoter, Node: peer})
 		}
 		if r.maybeCommit() {
 			// Tell followers right away instead of at the next heartbeat.
@@ -779,8 +821,8 @@ func (r *Raft) handleAppendEntriesResponse(m Message) {
 // Once one of those commits, every entry before it is committed too, because
 // logs that match at an entry match everywhere before it.
 func (r *Raft) maybeCommit() bool {
-	matches := make([]uint64, 0, len(r.peers))
-	for _, peer := range r.peers {
+	matches := make([]uint64, 0, len(r.voters))
+	for _, peer := range r.voters {
 		matches = append(matches, r.match[peer])
 	}
 	// Sorted from highest to lowest, the quorum-th value is stored on a
@@ -792,6 +834,7 @@ func (r *Raft) maybeCommit() bool {
 		return false
 	}
 	r.commit = candidate
+	defer r.checkRemovedLeader()
 	// The first commit of our term: reads waiting for it can start.
 	if waiting := r.waitingReads; len(waiting) > 0 {
 		r.waitingReads = nil
@@ -816,7 +859,7 @@ func (r *Raft) preCampaign() {
 		r.campaign()
 		return
 	}
-	for _, peer := range r.peers {
+	for _, peer := range r.voters {
 		if peer != r.id {
 			r.sendWithTerm(Message{Type: MsgPreVote, To: peer,
 				LastLogIndex: r.lastIndex(), LastLogTerm: r.termAt(r.lastIndex())}, r.term+1)
@@ -831,7 +874,7 @@ func (r *Raft) preCampaign() {
 // about our own state changes.
 func (r *Raft) handlePreVote(m Message) {
 	heardFromLeader := r.state == Leader || (r.leader != None && r.electionElapsed < r.electionTick)
-	if m.Term > r.term && !heardFromLeader && r.isUpToDate(m.LastLogIndex, m.LastLogTerm) {
+	if m.Term > r.term && !heardFromLeader && r.isUpToDate(m.LastLogIndex, m.LastLogTerm) && r.isVoter(m.From) {
 		r.sendWithTerm(Message{Type: MsgPreVoteResponse, To: m.From, Granted: true}, m.Term)
 		return
 	}
@@ -845,7 +888,13 @@ func (r *Raft) handlePreVoteResponse(m Message) {
 		return
 	}
 	r.votes[m.From] = true
-	if len(r.votes) >= r.quorum() {
+	granted := 0
+	for id := range r.votes {
+		if r.isVoter(id) {
+			granted++
+		}
+	}
+	if granted >= r.quorum() {
 		r.campaign()
 	}
 }
@@ -859,7 +908,7 @@ func (r *Raft) campaign() {
 		r.becomeLeader()
 		return
 	}
-	for _, peer := range r.peers {
+	for _, peer := range r.voters {
 		if peer != r.id {
 			r.send(Message{Type: MsgRequestVote, To: peer,
 				LastLogIndex: r.lastIndex(), LastLogTerm: r.termAt(r.lastIndex())})
@@ -897,13 +946,17 @@ func (r *Raft) becomeLeader() {
 	r.heartbeatElapsed = 0
 	// Start optimistic: assume every follower's log matches ours, and let
 	// rejections move next back until it finds the real match point.
-	r.next = make(map[NodeID]uint64, len(r.peers))
-	r.match = make(map[NodeID]uint64, len(r.peers))
+	r.next = make(map[NodeID]uint64)
+	r.match = make(map[NodeID]uint64)
 	r.snapshotWait = make(map[NodeID]int)
-	for _, peer := range r.peers {
+	for _, peer := range r.members() {
 		r.next[peer] = r.lastIndex() + 1
+		r.match[peer] = 0
 	}
 	r.match[r.id] = r.lastIndex()
+	// Any change in our log that is not applied yet may still commit:
+	// wait for it before allowing another.
+	r.pendingConfIndex = r.lastIndex()
 	// Append a no-op entry of our own term. Entries from earlier terms can
 	// only commit once an entry of the current term commits (see
 	// maybeCommit), so without it they could wait until a client writes. It
@@ -917,7 +970,10 @@ func (r *Raft) becomeLeader() {
 // broadcastAppend sends every follower an AppendEntries with the entries it
 // is missing, or none (a heartbeat) if it is up to date.
 func (r *Raft) broadcastAppend() {
-	for _, peer := range r.peers {
+	if r.state != Leader {
+		return // for example a leader that just stepped down after removing itself
+	}
+	for _, peer := range r.members() {
 		if peer != r.id {
 			r.sendAppend(peer)
 		}
@@ -1003,7 +1059,7 @@ func (r *Raft) resetElectionTimer() {
 
 // quorum is the number of votes that makes a majority of the group.
 func (r *Raft) quorum() int {
-	return len(r.peers)/2 + 1
+	return len(r.voters)/2 + 1
 }
 
 // send queues a message, stamping it with this node's ID and current term.

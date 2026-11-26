@@ -10,6 +10,14 @@
 //
 // Clients connect to any node with redis-cli -c: followers answer with MOVED
 // redirects to the leader, which redis-cli follows.
+//
+// Adding a machine to a running cluster: start it with --join (its --raft and
+// --clients lists include itself and the current members), then run
+//
+//	redis-cli -c -h <any member> CLUSTER ADD <id> <raft addr> <client addr>
+//
+// It joins as a learner and becomes a voter once it has caught up.
+// CLUSTER REMOVE <id> removes a node; CLUSTER MEMBERS lists the members.
 package main
 
 import (
@@ -33,6 +41,7 @@ func main() {
 	dataDir := flag.String("data-dir", "./node-data", "directory for the Raft log and the LSM engine")
 	tick := flag.Duration("tick", 100*time.Millisecond, "Raft tick; elections take 10-20 ticks")
 	snapshotEvery := flag.Uint64("snapshot-every", 10000, "applied entries between snapshots (log compaction)")
+	join := flag.Bool("join", false, "start outside the group and wait for a member to run CLUSTER ADD for this node")
 	flag.Parse()
 
 	raftAddrs, err := cluster.ParseAddrs(*raftList)
@@ -55,7 +64,7 @@ func main() {
 	node, err := cluster.Start(cluster.Config{
 		ID: raft.NodeID(*id), RaftAddrs: raftAddrs, ClientAddrs: clientAddrs,
 		RaftListen: *raftListen, ClientListen: *clientListen,
-		DataDir: *dataDir, TickInterval: *tick, SnapshotEvery: *snapshotEvery,
+		DataDir: *dataDir, TickInterval: *tick, SnapshotEvery: *snapshotEvery, Join: *join,
 	})
 	if err != nil {
 		log.Fatalf("start node %d: %v", *id, err)

@@ -20,7 +20,6 @@ func TestNewValidatesConfig(t *testing.T) {
 		config Config
 	}{
 		{"no ID", Config{Peers: []NodeID{1}, ElectionTick: 10, HeartbeatTick: 1}},
-		{"ID not in peers", Config{ID: 1, Peers: []NodeID{2, 3}, ElectionTick: 10, HeartbeatTick: 1}},
 		{"duplicate peer", Config{ID: 1, Peers: []NodeID{1, 2, 2}, ElectionTick: 10, HeartbeatTick: 1}},
 		{"None as peer", Config{ID: 1, Peers: []NodeID{1, None}, ElectionTick: 10, HeartbeatTick: 1}},
 		{"heartbeat not below election", Config{ID: 1, Peers: []NodeID{1}, ElectionTick: 5, HeartbeatTick: 5}},
