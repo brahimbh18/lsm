@@ -1,0 +1,73 @@
+// Command lsm-node runs one node of a replicated LSM key-value cluster.
+//
+// Every node gets the same --raft and --clients lists; only --id differs.
+// Example for a 3-node cluster on three machines:
+//
+//	lsm-node --id 1 \
+//	  --raft    1=10.0.0.1:7001,2=10.0.0.2:7001,3=10.0.0.3:7001 \
+//	  --clients 1=10.0.0.1:6380,2=10.0.0.2:6380,3=10.0.0.3:6380 \
+//	  --data-dir /var/lib/lsm
+//
+// Clients connect to any node with redis-cli -c: followers answer with MOVED
+// redirects to the leader, which redis-cli follows.
+package main
+
+import (
+	"flag"
+	"log"
+	"os"
+	"os/signal"
+	"syscall"
+	"time"
+
+	"lsm/internal/cluster"
+	"lsm/internal/raft"
+)
+
+func main() {
+	id := flag.Uint64("id", 0, "this node's ID (a key in --raft and --clients)")
+	raftList := flag.String("raft", "", "Raft addresses of all nodes: 1=host:port,2=host:port,...")
+	clientList := flag.String("clients", "", "client (RESP) addresses of all nodes: 1=host:port,...")
+	raftListen := flag.String("raft-listen", "", "Raft listen address (default :<port of this node in --raft>)")
+	clientListen := flag.String("client-listen", "", "client listen address (default :<port of this node in --clients>)")
+	dataDir := flag.String("data-dir", "./node-data", "directory for the Raft log and the LSM engine")
+	tick := flag.Duration("tick", 100*time.Millisecond, "Raft tick; elections take 10-20 ticks")
+	flag.Parse()
+
+	raftAddrs, err := cluster.ParseAddrs(*raftList)
+	if err != nil {
+		log.Fatalf("--raft: %v", err)
+	}
+	clientAddrs, err := cluster.ParseAddrs(*clientList)
+	if err != nil {
+		log.Fatalf("--clients: %v", err)
+	}
+	if len(raftAddrs) == 0 || len(raftAddrs) != len(clientAddrs) {
+		log.Fatal("--raft and --clients must list the same nodes")
+	}
+	for node := range raftAddrs {
+		if _, ok := clientAddrs[node]; !ok {
+			log.Fatalf("node %d is in --raft but not in --clients", node)
+		}
+	}
+
+	node, err := cluster.Start(cluster.Config{
+		ID: raft.NodeID(*id), RaftAddrs: raftAddrs, ClientAddrs: clientAddrs,
+		RaftListen: *raftListen, ClientListen: *clientListen,
+		DataDir: *dataDir, TickInterval: *tick,
+	})
+	if err != nil {
+		log.Fatalf("start node %d: %v", *id, err)
+	}
+	log.Printf("node %d: clients on %s, raft on %s, data in %s (%d-node cluster)",
+		*id, node.ClientAddr(), raftAddrs[raft.NodeID(*id)], *dataDir, len(raftAddrs))
+
+	signals := make(chan os.Signal, 1)
+	signal.Notify(signals, os.Interrupt, syscall.SIGTERM)
+	<-signals
+	log.Printf("node %d: shutting down", *id)
+	if err := node.Stop(); err != nil {
+		log.Printf("node %d: shutdown: %v", *id, err)
+		os.Exit(1)
+	}
+}

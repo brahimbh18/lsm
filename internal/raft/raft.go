@@ -15,8 +15,9 @@
 // including lost, delayed, and reordered messages, from a random seed.
 //
 // Implemented so far: leader election (step 1), log replication (step 2),
-// commitment with the election restriction (step 3), and persistence with
-// restart from saved state (step 4).
+// commitment with the election restriction (step 3), persistence with
+// restart from saved state (step 4), and linearizable reads with ReadIndex
+// (step 10).
 package raft
 
 import (
@@ -117,6 +118,17 @@ type Ready struct {
 	Entries          []Entry
 	Messages         []Message
 	CommittedEntries []Entry
+	// ReadStates answers ReadIndex requests. A read with OK may be served
+	// once the state machine has applied Index; one without OK failed
+	// because this node stopped being leader.
+	ReadStates []ReadState
+}
+
+// ReadState is the answer to one ReadIndex request.
+type ReadState struct {
+	ID    uint64
+	Index uint64
+	OK    bool
 }
 
 // Status is a snapshot of a node's role and term, for tests and debugging.
@@ -181,11 +193,29 @@ type Raft struct {
 
 	// msgs is the outbox, handed out by Ready.
 	msgs []Message
+
+	// Linearizable reads (ReadIndex), leader only. readSeq numbers read
+	// rounds; every AppendEntries carries the latest one. waitingReads are
+	// requests made before this term's first entry committed; pendingReads
+	// wait for a majority to echo their round; readStates are answers not
+	// yet handed out by Ready.
+	readSeq      uint64
+	waitingReads []uint64
+	pendingReads []pendingRead
+	readStates   []ReadState
 	// saved is the HardState handed out by the last Ready, to detect changes.
 	saved HardState
 	// unsavedFrom is the lowest log index changed since the last Ready (0 if
 	// none): the caller must save the log from there on.
 	unsavedFrom uint64
+}
+
+// pendingRead is a read waiting for a majority to confirm leadership.
+type pendingRead struct {
+	id    uint64
+	index uint64 // commit index when the read was accepted
+	seq   uint64 // the read round that must be echoed
+	acks  map[NodeID]bool
 }
 
 // New returns a node in the follower state at term 0.
@@ -261,7 +291,8 @@ func (r *Raft) Status() Status {
 
 // HasReady reports whether Ready would return any work.
 func (r *Raft) HasReady() bool {
-	return len(r.msgs) > 0 || r.hardState() != r.saved || r.unsavedFrom != 0 || r.applied < r.commit
+	return len(r.msgs) > 0 || r.hardState() != r.saved || r.unsavedFrom != 0 || r.applied < r.commit ||
+		len(r.readStates) > 0
 }
 
 // Ready returns the work produced since the last call and considers it
@@ -282,6 +313,7 @@ func (r *Raft) Ready() Ready {
 		r.unsavedFrom = 0
 	}
 	rd.Messages, r.msgs = r.msgs, nil
+	rd.ReadStates, r.readStates = r.readStates, nil
 	if r.applied < r.commit {
 		rd.CommittedEntries = slices.Clone(r.log[r.applied:r.commit])
 		r.applied = r.commit
@@ -324,6 +356,72 @@ func (r *Raft) appendEntry(entry Entry) uint64 {
 	// With a single node, the leader alone is a majority.
 	r.maybeCommit()
 	return entry.Index
+}
+
+// ReadIndex asks for a linearizable read, identified by id. Reading the
+// leader's own copy is not enough: a leader cut off by a partition may not
+// know it has been replaced, and would serve stale data. So the leader:
+//
+//  1. waits until an entry of its own term has committed (its no-op), so
+//     its commit index is at least as new as any previous leader's;
+//  2. records its commit index as the read's index;
+//  3. sends a heartbeat round and waits for a majority to answer it, which
+//     proves no newer leader existed when the read began.
+//
+// The answer arrives as a ReadState in a later Ready; the read may be served
+// once the state machine has applied ReadState.Index. Only the leader
+// accepts reads.
+func (r *Raft) ReadIndex(id uint64) error {
+	if r.state != Leader {
+		return ErrNotLeader
+	}
+	if r.termAt(r.commit) != r.term {
+		r.waitingReads = append(r.waitingReads, id)
+		return nil
+	}
+	r.startRead(id)
+	return nil
+}
+
+// startRead begins a read round for one request.
+func (r *Raft) startRead(id uint64) {
+	if r.quorum() == 1 {
+		r.readStates = append(r.readStates, ReadState{ID: id, Index: r.commit, OK: true})
+		return
+	}
+	r.readSeq++
+	r.pendingReads = append(r.pendingReads, pendingRead{
+		id: id, index: r.commit, seq: r.readSeq, acks: map[NodeID]bool{r.id: true},
+	})
+	r.broadcastAppend()
+}
+
+// ackReads records that peer echoed read round seq, and confirms every
+// pending read that a majority has now acknowledged.
+func (r *Raft) ackReads(peer NodeID, seq uint64) {
+	remaining := r.pendingReads[:0]
+	for _, read := range r.pendingReads {
+		if read.seq <= seq {
+			read.acks[peer] = true
+		}
+		if len(read.acks) >= r.quorum() {
+			r.readStates = append(r.readStates, ReadState{ID: read.id, Index: read.index, OK: true})
+			continue
+		}
+		remaining = append(remaining, read)
+	}
+	r.pendingReads = remaining
+}
+
+// failReads answers every waiting read as failed, when leadership ends.
+func (r *Raft) failReads() {
+	for _, id := range r.waitingReads {
+		r.readStates = append(r.readStates, ReadState{ID: id})
+	}
+	for _, read := range r.pendingReads {
+		r.readStates = append(r.readStates, ReadState{ID: read.id})
+	}
+	r.waitingReads, r.pendingReads = nil, nil
 }
 
 // Tick advances the node's logical clock by one tick.
@@ -467,7 +565,7 @@ func (r *Raft) handleAppendEntries(m Message) {
 	if m.PrevLogIndex > r.lastIndex() {
 		// Our log is too short: tell the leader where it ends.
 		r.send(Message{Type: MsgAppendEntriesResponse, To: m.From, PrevLogIndex: m.PrevLogIndex,
-			ConflictTerm: 0, ConflictIndex: r.lastIndex() + 1})
+			ConflictTerm: 0, ConflictIndex: r.lastIndex() + 1, ReadSeq: m.ReadSeq})
 		return
 	}
 	if term := r.termAt(m.PrevLogIndex); term != m.PrevLogTerm {
@@ -478,7 +576,7 @@ func (r *Raft) handleAppendEntries(m Message) {
 			first--
 		}
 		r.send(Message{Type: MsgAppendEntriesResponse, To: m.From, PrevLogIndex: m.PrevLogIndex,
-			ConflictTerm: term, ConflictIndex: first})
+			ConflictTerm: term, ConflictIndex: first, ReadSeq: m.ReadSeq})
 		return
 	}
 
@@ -504,7 +602,7 @@ func (r *Raft) handleAppendEntries(m Message) {
 	if newCommit := min(m.Commit, matched); newCommit > r.commit {
 		r.commit = newCommit
 	}
-	r.send(Message{Type: MsgAppendEntriesResponse, To: m.From, Success: true, MatchIndex: matched})
+	r.send(Message{Type: MsgAppendEntriesResponse, To: m.From, Success: true, MatchIndex: matched, ReadSeq: m.ReadSeq})
 }
 
 // handleAppendEntriesResponse updates the leader's view of a follower's log.
@@ -513,6 +611,11 @@ func (r *Raft) handleAppendEntriesResponse(m Message) {
 		return // a late response after we stepped down
 	}
 	peer := m.From
+	// Any response of this term, accepting or not, shows the peer still
+	// follows us: it counts toward confirming reads.
+	if m.ReadSeq > 0 && len(r.pendingReads) > 0 {
+		r.ackReads(peer, m.ReadSeq)
+	}
 	if m.Success {
 		// Responses can arrive out of order: only ever move forward.
 		r.match[peer] = max(r.match[peer], m.MatchIndex)
@@ -564,6 +667,13 @@ func (r *Raft) maybeCommit() bool {
 		return false
 	}
 	r.commit = candidate
+	// The first commit of our term: reads waiting for it can start.
+	if waiting := r.waitingReads; len(waiting) > 0 {
+		r.waitingReads = nil
+		for _, id := range waiting {
+			r.startRead(id)
+		}
+	}
 	return true
 }
 
@@ -585,6 +695,7 @@ func (r *Raft) campaign() {
 }
 
 func (r *Raft) becomeFollower(term uint64, leader NodeID) {
+	r.failReads()
 	if term > r.term {
 		r.term = term
 		r.votedFor = None // a new term starts with no vote cast
@@ -597,6 +708,7 @@ func (r *Raft) becomeFollower(term uint64, leader NodeID) {
 }
 
 func (r *Raft) becomeCandidate() {
+	r.failReads()
 	r.term++
 	r.votedFor = r.id
 	r.state = Candidate
@@ -655,6 +767,7 @@ func (r *Raft) sendAppend(peer NodeID) {
 		// later be truncated and overwritten if we become a follower.
 		Entries: slices.Clone(r.log[prev:end]),
 		Commit:  r.commit,
+		ReadSeq: r.readSeq,
 	})
 }
 

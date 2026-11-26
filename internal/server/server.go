@@ -176,7 +176,18 @@ func wrongArgs(out []byte, name string) []byte {
 	return protocol.Error(out, []byte(fmt.Sprintf("ERR wrong number of arguments for '%s' command", name)))
 }
 
+// RESPError is implemented by store errors that choose their own RESP error
+// line, such as "MOVED 0 host:port" (redis-cli -c follows it) or "TRYAGAIN".
+type RESPError interface {
+	error
+	RESP() string
+}
+
 func storeError(out []byte, err error) []byte {
+	var respErr RESPError
+	if errors.As(err, &respErr) {
+		return protocol.Error(out, []byte(respErr.RESP()))
+	}
 	if errors.Is(err, engine.ErrClosed) {
 		return protocol.Error(out, []byte("ERR database is closed"))
 	}

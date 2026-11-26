@@ -91,6 +91,10 @@ type Message struct {
 	Entries []Entry
 	// Commit, in a MsgAppendEntries, is the leader's commit index.
 	Commit uint64
+	// ReadSeq, in a MsgAppendEntries, is the leader's latest read round
+	// (see Raft.ReadIndex); a MsgAppendEntriesResponse echoes it. A majority
+	// echoing a round proves the sender was still leader when it began.
+	ReadSeq uint64
 
 	// Success is set in a MsgAppendEntriesResponse that accepts the request.
 	Success bool

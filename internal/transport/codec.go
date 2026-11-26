@@ -16,7 +16,7 @@ var errShort = errors.New("transport: message too short")
 //	group u64 | type u8 | from u64 | to u64 | term u64 |
 //	lastLogIndex u64 | lastLogTerm u64 | flags u8 (1 granted, 2 success) |
 //	prevLogIndex u64 | prevLogTerm u64 | commit u64 | matchIndex u64 |
-//	conflictTerm u64 | conflictIndex u64 |
+//	conflictTerm u64 | conflictIndex u64 | readSeq u64 |
 //	entry count u32 | entries (index u64, term u64, type u8, data length u32, data)
 //
 // All integers are big-endian.
@@ -35,7 +35,7 @@ func encodeMessage(dst []byte, group uint64, m raft.Message) []byte {
 		flags |= 2
 	}
 	dst = append(dst, flags)
-	for _, v := range []uint64{m.PrevLogIndex, m.PrevLogTerm, m.Commit, m.MatchIndex, m.ConflictTerm, m.ConflictIndex} {
+	for _, v := range []uint64{m.PrevLogIndex, m.PrevLogTerm, m.Commit, m.MatchIndex, m.ConflictTerm, m.ConflictIndex, m.ReadSeq} {
 		dst = be.AppendUint64(dst, v)
 	}
 	dst = be.AppendUint32(dst, uint32(len(m.Entries)))
@@ -92,7 +92,7 @@ func decodeMessage(payload []byte) (uint64, raft.Message, error) {
 	flags := d.u8()
 	m.Granted, m.Success = flags&1 != 0, flags&2 != 0
 	m.PrevLogIndex, m.PrevLogTerm, m.Commit = d.u64(), d.u64(), d.u64()
-	m.MatchIndex, m.ConflictTerm, m.ConflictIndex = d.u64(), d.u64(), d.u64()
+	m.MatchIndex, m.ConflictTerm, m.ConflictIndex, m.ReadSeq = d.u64(), d.u64(), d.u64(), d.u64()
 	count := d.u32()
 	if d.err == nil && int64(count) > int64(len(payload)) {
 		return 0, raft.Message{}, fmt.Errorf("transport: %d entries exceed the frame", count)

@@ -21,7 +21,7 @@ func TestCodecRoundTrip(t *testing.T) {
 		{Type: raft.MsgRequestVoteResponse, From: 2, To: 1, Term: 7, Granted: true},
 		{Type: raft.MsgAppendEntries, From: 1, To: 3, Term: 7, PrevLogIndex: 39, PrevLogTerm: 6, Commit: 38,
 			Entries: []raft.Entry{{Index: 40, Term: 7, Type: raft.EntryNoop}, {Index: 41, Term: 7, Data: []byte("SET a 1")}}},
-		{Type: raft.MsgAppendEntriesResponse, From: 3, To: 1, Term: 7, Success: true, MatchIndex: 41},
+		{Type: raft.MsgAppendEntriesResponse, From: 3, To: 1, Term: 7, Success: true, MatchIndex: 41, ReadSeq: 9},
 		{Type: raft.MsgAppendEntriesResponse, From: 3, To: 1, Term: 7, PrevLogIndex: 39, ConflictTerm: 5, ConflictIndex: 30},
 	}
 	for _, want := range messages {

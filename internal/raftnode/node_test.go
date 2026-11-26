@@ -441,3 +441,43 @@ func TestFiveNodesTolerateTwoFailures(t *testing.T) {
 	}
 	c.waitApplied([]string{"with 3 of 5"})
 }
+
+func TestReadBarrierSeesCompletedWritesOnlyOnTheLeader(t *testing.T) {
+	c := newCluster(t, 3)
+	leader := c.leader()
+	if err := c.propose(leader, "w"); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := c.node(leader).ReadBarrier(ctx); err != nil {
+		t.Fatalf("ReadBarrier on the leader: %v", err)
+	}
+	if got := c.machines[leader].snapshot(); !slices.Equal(got, []string{"w"}) {
+		t.Fatalf("after ReadBarrier the leader has %v, want the completed write", got)
+	}
+	follower := raft.NodeID(1)
+	if follower == leader {
+		follower = 2
+	}
+	var notLeader *NotLeaderError
+	if err := c.node(follower).ReadBarrier(ctx); !errors.As(err, &notLeader) || notLeader.Leader != leader {
+		t.Fatalf("ReadBarrier on a follower: err = %v, want NotLeaderError{%d}", err, leader)
+	}
+}
+
+func TestReadBarrierOnCutOffLeaderDoesNotSucceed(t *testing.T) {
+	c := newCluster(t, 3)
+	leader := c.leader()
+	for _, id := range c.ids {
+		if id != leader {
+			c.setCut(id, true)
+		}
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+	defer cancel()
+	err := c.node(leader).ReadBarrier(ctx)
+	if err == nil {
+		t.Fatal("a cut-off leader confirmed a read: it could serve stale data")
+	}
+}

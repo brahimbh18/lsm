@@ -27,6 +27,9 @@ var (
 	// by a new leader before it committed. The command was not applied; the
 	// client may retry it.
 	ErrProposalDropped = errors.New("raftnode: proposal dropped by a new leader")
+	// ErrLeadershipLost is returned by ReadBarrier when the node stopped
+	// being leader before it could confirm the read. Retry on the leader.
+	ErrLeadershipLost = errors.New("raftnode: leadership lost during read")
 )
 
 // NotLeaderError is returned by Propose on a node that is not the leader.
@@ -93,12 +96,20 @@ type Node struct {
 
 	inbox     chan raft.Message
 	proposals chan proposal
+	reads     chan chan error
 	stop      chan struct{}
 	done      chan struct{}
 	stopOnce  sync.Once
 
 	// pending maps a proposed entry's index to its waiter (loop only).
 	pending map[uint64]waiter
+	// applied is the last index applied to the state machine (loop only).
+	applied uint64
+	// Reads (loop only): readWaiters by ReadIndex ID, and confirmed reads
+	// waiting for the state machine to reach their index.
+	nextReadID  uint64
+	readWaiters map[uint64]chan error
+	readyReads  []confirmedRead
 
 	mu     sync.Mutex
 	status raft.Status // copy published by the loop after each step
@@ -120,6 +131,11 @@ type proposeResult struct {
 type waiter struct {
 	term uint64
 	done chan error
+}
+
+type confirmedRead struct {
+	index uint64
+	done  chan error
 }
 
 // Start opens the node's state from cfg.Dir and starts its loop.
@@ -155,12 +171,15 @@ func Start(cfg Config) (*Node, error) {
 	}
 	n := &Node{
 		raft: core, store: store, transport: cfg.Transport, machine: cfg.StateMachine,
-		tick:      cfg.TickInterval,
-		inbox:     make(chan raft.Message, inboxSize),
-		proposals: make(chan proposal),
-		stop:      make(chan struct{}),
-		done:      make(chan struct{}),
-		pending:   make(map[uint64]waiter),
+		tick:        cfg.TickInterval,
+		inbox:       make(chan raft.Message, inboxSize),
+		proposals:   make(chan proposal),
+		reads:       make(chan chan error),
+		stop:        make(chan struct{}),
+		done:        make(chan struct{}),
+		pending:     make(map[uint64]waiter),
+		applied:     cfg.StateMachine.Applied(),
+		readWaiters: make(map[uint64]chan error),
 	}
 	n.status = core.Status()
 	go n.run()
@@ -202,6 +221,29 @@ func (n *Node) Propose(ctx context.Context, data []byte) error {
 	}
 }
 
+// ReadBarrier returns once a read issued now may be served from this node's
+// state machine and see every write that completed before the call: the
+// leader confirms with a majority that it is still leader (ReadIndex), then
+// waits until its state machine has applied the read's index. It fails with
+// *NotLeaderError on a follower, ErrLeadershipLost if leadership ended
+// meanwhile, ErrStopped, or ctx's error.
+func (n *Node) ReadBarrier(ctx context.Context) error {
+	done := make(chan error, 1)
+	select {
+	case n.reads <- done:
+	case <-n.done:
+		return ErrStopped
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	select {
+	case err := <-done:
+		return err
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
 // Status returns the node's role, term, leader, and log positions.
 func (n *Node) Status() raft.Status {
 	n.mu.Lock()
@@ -231,6 +273,13 @@ func (n *Node) run() {
 			w.done <- ErrStopped
 			delete(n.pending, index)
 		}
+		for id, done := range n.readWaiters {
+			done <- ErrStopped
+			delete(n.readWaiters, id)
+		}
+		for _, read := range n.readyReads {
+			read.done <- ErrStopped
+		}
 		if err := n.store.Close(); err != nil {
 			n.fail(err)
 		}
@@ -255,6 +304,13 @@ func (n *Node) run() {
 			}
 		case p := <-n.proposals:
 			n.propose(p)
+		case done := <-n.reads:
+			n.nextReadID++
+			if err := n.raft.ReadIndex(n.nextReadID); err != nil {
+				done <- &NotLeaderError{Leader: n.raft.Status().Leader}
+			} else {
+				n.readWaiters[n.nextReadID] = done
+			}
 		case <-n.stop:
 			return
 		}
@@ -293,10 +349,37 @@ func (n *Node) handleReady() error {
 			if err := n.machine.Apply(rd.CommittedEntries); err != nil {
 				return fmt.Errorf("raftnode: apply: %w", err)
 			}
+			n.applied = rd.CommittedEntries[len(rd.CommittedEntries)-1].Index
 			n.resolve(rd.CommittedEntries)
 		}
+		for _, state := range rd.ReadStates {
+			done, ok := n.readWaiters[state.ID]
+			if !ok {
+				continue
+			}
+			delete(n.readWaiters, state.ID)
+			if !state.OK {
+				done <- ErrLeadershipLost
+				continue
+			}
+			n.readyReads = append(n.readyReads, confirmedRead{index: state.Index, done: done})
+		}
+		n.releaseReads()
 	}
 	return nil
+}
+
+// releaseReads answers confirmed reads whose index has been applied.
+func (n *Node) releaseReads() {
+	remaining := n.readyReads[:0]
+	for _, read := range n.readyReads {
+		if read.index <= n.applied {
+			read.done <- nil
+		} else {
+			remaining = append(remaining, read)
+		}
+	}
+	n.readyReads = remaining
 }
 
 // resolve wakes the proposals whose index was just applied. If the entry at

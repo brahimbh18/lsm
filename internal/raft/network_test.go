@@ -57,6 +57,8 @@ type network struct {
 	inflight []Message
 	// blocked[from][to] drops every message from one node to another.
 	blocked map[NodeID]map[NodeID]bool
+	// readStates collects ReadStates handed out by Ready (see round2).
+	readStates []ReadState
 	// dropRate is the chance that any message is lost.
 	dropRate float64
 	// delayRate is the chance that a message waits for a later round.
@@ -176,7 +178,16 @@ func (nw *network) collect() {
 			nw.appliedNext[id]++
 		}
 		nw.applied[id] = append(nw.applied[id], rd.CommittedEntries...)
+		nw.readStates = append(nw.readStates, rd.ReadStates...)
 	}
+}
+
+// round2 runs a round and returns the ReadStates produced during it.
+func (nw *network) round2() []ReadState {
+	nw.round()
+	states := nw.readStates
+	nw.readStates = nil
+	return states
 }
 
 // runUntil runs rounds until done returns true, failing after maxRounds.
