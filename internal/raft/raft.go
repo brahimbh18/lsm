@@ -2,26 +2,36 @@
 // Ousterhout, "In Search of an Understandable Consensus Algorithm", 2014).
 //
 // The core is a pure state machine: it has no goroutines, network, clock, or
-// disk. The caller drives it with three kinds of input and collects its
-// output:
+// disk. The caller drives it with inputs and collects its output:
 //
 //   - Tick advances its logical clock by one tick (time passing).
 //   - Step delivers a message from another node.
-//   - Messages returns the messages it wants sent to other nodes.
+//   - Propose (leader only) adds a command to the log.
+//   - Ready returns the work produced since the last call: state to save,
+//     messages to send, and committed entries to apply, in that order.
 //
 // Because nothing happens unless the caller makes it happen, a test can run
 // a whole cluster in one goroutine and reproduce any ordering of events,
 // including lost, delayed, and reordered messages, from a random seed.
 //
-// Step 1 implements leader election only: there is no log yet, so
-// AppendEntries is used purely as the leader's heartbeat.
+// Implemented so far: leader election (step 1), log replication (step 2),
+// commitment with the election restriction (step 3), and persistence with
+// restart from saved state (step 4).
 package raft
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"math/rand"
+	"slices"
 )
+
+// ErrNotLeader is returned by Propose on a node that is not the leader.
+var ErrNotLeader = errors.New("raft: not the leader")
+
+// DefaultMaxEntriesPerMessage is used when Config.MaxEntriesPerMessage is 0.
+const DefaultMaxEntriesPerMessage = 64
 
 // State is a node's role. Every node starts as a follower.
 type State int
@@ -66,14 +76,58 @@ type Config struct {
 	// Rand is the source for randomized election timeouts. Nil uses a source
 	// seeded with ID. Tests pass a seeded source to reproduce a run.
 	Rand *rand.Rand
+
+	// HardState and Entries restore a node from what it saved before it
+	// stopped (zero values for a brand-new node). Applied is how far the
+	// caller's state machine got; entries after it are handed out again.
+	HardState HardState
+	Entries   []Entry
+	Applied   uint64
+	// MaxEntriesPerMessage caps how many entries one AppendEntries carries,
+	// so a far-behind follower catches up in bounded messages
+	// (default DefaultMaxEntriesPerMessage).
+	MaxEntriesPerMessage int
+}
+
+// HardState is the part of a node's state that must be on stable storage
+// before it sends any message (paper figure 2, "persistent state"): the
+// current term and the vote cast in it, which together make "one vote per
+// term" survive a crash, plus the commit index, so a restarted node can
+// re-apply committed entries without waiting for a leader.
+type HardState struct {
+	Term   uint64
+	Vote   NodeID
+	Commit uint64
+}
+
+// Ready is a batch of work produced by the node. The caller must handle it
+// in this order before calling Ready again:
+//
+//  1. Save: if HardStateChanged, store HardState; if Entries is not empty,
+//     remove every stored entry with Index >= Entries[0].Index and store
+//     Entries. Make both durable (fsync).
+//  2. Send Messages.
+//  3. Apply CommittedEntries to the state machine, in order.
+//
+// Saving before sending is what makes promises survive a crash: a vote or an
+// accepted entry is on disk before anyone hears about it.
+type Ready struct {
+	HardState        HardState
+	HardStateChanged bool
+	Entries          []Entry
+	Messages         []Message
+	CommittedEntries []Entry
 }
 
 // Status is a snapshot of a node's role and term, for tests and debugging.
 type Status struct {
-	ID     NodeID
-	State  State
-	Term   uint64
-	Leader NodeID
+	ID        NodeID
+	State     State
+	Term      uint64
+	Leader    NodeID
+	LastIndex uint64
+	Commit    uint64
+	Applied   uint64
 }
 
 // Raft is one node's Raft state machine.
@@ -88,12 +142,32 @@ type Raft struct {
 	term uint64
 	// votedFor is the candidate this node voted for in term, or None.
 	votedFor NodeID
+	// log holds the entries; log[i] has Index i+1.
+	log []Entry
+
+	// commit is the highest index known to be committed: stored on a
+	// majority, and so guaranteed to be in every future leader's log. It
+	// never decreases, and committed entries are never removed.
+	commit uint64
+	// applied is the highest index handed out by CommittedEntries.
+	applied uint64
 
 	state  State
 	leader NodeID // the leader of term, if known
 
 	// votes records the vote responses a candidate received in this term.
 	votes map[NodeID]bool
+
+	// Leader state (paper figure 2), reset when a node becomes leader.
+	//
+	// next[p] is the index of the next entry to send to peer p. It starts
+	// optimistic (just after the leader's last entry) and moves back each
+	// time p rejects an AppendEntries.
+	next map[NodeID]uint64
+	// match[p] is the highest index known to be the same in p's log and
+	// the leader's. It only grows. Step 3 uses it to decide commits.
+	match      map[NodeID]uint64
+	maxEntries int
 
 	electionTick  int
 	heartbeatTick int
@@ -105,8 +179,13 @@ type Raft struct {
 	// heartbeatElapsed counts ticks since the leader's last heartbeat.
 	heartbeatElapsed int
 
-	// msgs is the outbox, drained by Messages.
+	// msgs is the outbox, handed out by Ready.
 	msgs []Message
+	// saved is the HardState handed out by the last Ready, to detect changes.
+	saved HardState
+	// unsavedFrom is the lowest log index changed since the last Ready (0 if
+	// none): the caller must save the log from there on.
+	unsavedFrom uint64
 }
 
 // New returns a node in the follower state at term 0.
@@ -131,28 +210,120 @@ func New(config Config) (*Raft, error) {
 	if random == nil {
 		random = rand.New(rand.NewSource(int64(config.ID)))
 	}
+	maxEntries := config.MaxEntriesPerMessage
+	if maxEntries <= 0 {
+		maxEntries = DefaultMaxEntriesPerMessage
+	}
 	r := &Raft{
 		id:            config.ID,
 		peers:         append([]NodeID(nil), config.Peers...),
 		electionTick:  config.ElectionTick,
 		heartbeatTick: config.HeartbeatTick,
 		rand:          random,
+		maxEntries:    maxEntries,
 	}
-	r.becomeFollower(0, None)
+	if err := r.restore(config.HardState, config.Entries, config.Applied); err != nil {
+		return nil, err
+	}
+	// Restart as a follower in the saved term. Leadership is never restored:
+	// a leader that restarts must win a new election.
+	r.becomeFollower(r.term, None)
 	return r, nil
+}
+
+// restore loads saved state, checking that it is consistent.
+func (r *Raft) restore(hardState HardState, entries []Entry, applied uint64) error {
+	for position, entry := range entries {
+		if entry.Index != uint64(position+1) {
+			return fmt.Errorf("raft: saved entry %d has index %d, want %d", position, entry.Index, position+1)
+		}
+		if entry.Term > hardState.Term || (position > 0 && entry.Term < entries[position-1].Term) {
+			return fmt.Errorf("raft: saved entry %d has term %d, out of order or after saved term %d",
+				entry.Index, entry.Term, hardState.Term)
+		}
+	}
+	if hardState.Commit > uint64(len(entries)) || applied > hardState.Commit {
+		return fmt.Errorf("raft: saved commit %d or applied %d past the %d saved entries",
+			hardState.Commit, applied, len(entries))
+	}
+	r.term, r.votedFor, r.commit = hardState.Term, hardState.Vote, hardState.Commit
+	r.log = slices.Clone(entries)
+	r.applied = applied
+	r.saved = hardState
+	return nil
 }
 
 // Status reports the node's current role, term, and known leader.
 func (r *Raft) Status() Status {
-	return Status{ID: r.id, State: r.state, Term: r.term, Leader: r.leader}
+	return Status{ID: r.id, State: r.state, Term: r.term, Leader: r.leader,
+		LastIndex: r.lastIndex(), Commit: r.commit, Applied: r.applied}
 }
 
-// Messages returns the messages produced since the last call and clears the
-// outbox. The caller is responsible for delivering them.
-func (r *Raft) Messages() []Message {
-	msgs := r.msgs
-	r.msgs = nil
-	return msgs
+// HasReady reports whether Ready would return any work.
+func (r *Raft) HasReady() bool {
+	return len(r.msgs) > 0 || r.hardState() != r.saved || r.unsavedFrom != 0 || r.applied < r.commit
+}
+
+// Ready returns the work produced since the last call and considers it
+// handed off: the caller must process it as described on Ready (save, then
+// send, then apply) before calling Ready again.
+//
+// Committed entries are handed out in log order, once each. Every node hands
+// out the same entries in the same order: that is the guarantee the state
+// machine relies on.
+func (r *Raft) Ready() Ready {
+	var rd Ready
+	if hardState := r.hardState(); hardState != r.saved {
+		rd.HardState, rd.HardStateChanged = hardState, true
+		r.saved = hardState
+	}
+	if r.unsavedFrom != 0 {
+		rd.Entries = slices.Clone(r.log[r.unsavedFrom-1:])
+		r.unsavedFrom = 0
+	}
+	rd.Messages, r.msgs = r.msgs, nil
+	if r.applied < r.commit {
+		rd.CommittedEntries = slices.Clone(r.log[r.applied:r.commit])
+		r.applied = r.commit
+	}
+	return rd
+}
+
+func (r *Raft) hardState() HardState {
+	return HardState{Term: r.term, Vote: r.votedFor, Commit: r.commit}
+}
+
+// markUnsaved records that the log changed at index and must be saved from
+// there on.
+func (r *Raft) markUnsaved(index uint64) {
+	if r.unsavedFrom == 0 || index < r.unsavedFrom {
+		r.unsavedFrom = index
+	}
+}
+
+// Propose appends data to the log as a new entry and starts replicating it.
+// Only the leader accepts proposals. The returned index is where the entry
+// sits in the leader's log; it is not committed yet, and it can still be
+// overwritten if this leader loses its leadership before a majority has it.
+func (r *Raft) Propose(data []byte) (uint64, error) {
+	if r.state != Leader {
+		return 0, ErrNotLeader
+	}
+	index := r.appendEntry(Entry{Type: EntryNormal, Data: bytes.Clone(data)})
+	r.broadcastAppend()
+	return index, nil
+}
+
+// appendEntry adds an entry of the current term to the leader's own log.
+func (r *Raft) appendEntry(entry Entry) uint64 {
+	entry.Term = r.term
+	entry.Index = r.lastIndex() + 1
+	r.log = append(r.log, entry)
+	r.markUnsaved(entry.Index)
+	r.match[r.id] = entry.Index
+	// With a single node, the leader alone is a majority.
+	r.maybeCommit()
+	return entry.Index
 }
 
 // Tick advances the node's logical clock by one tick.
@@ -161,7 +332,7 @@ func (r *Raft) Tick() {
 		r.heartbeatElapsed++
 		if r.heartbeatElapsed >= r.heartbeatTick {
 			r.heartbeatElapsed = 0
-			r.broadcastHeartbeat()
+			r.broadcastAppend()
 		}
 		return
 	}
@@ -214,7 +385,7 @@ func (r *Raft) Step(m Message) error {
 	case MsgAppendEntries:
 		r.handleAppendEntries(m)
 	case MsgAppendEntriesResponse:
-		// Step 1 has no log, so there is nothing to track yet.
+		r.handleAppendEntriesResponse(m)
 	default:
 		return fmt.Errorf("raft: unknown message type %v", m.Type)
 	}
@@ -222,15 +393,20 @@ func (r *Raft) Step(m Message) error {
 }
 
 // handleRequestVote decides whether to vote for a candidate in the current
-// term. Each node votes at most once per term, first come first served; that
-// is what makes it impossible for two candidates to both reach a majority in
-// the same term. Voting again for the same candidate is allowed, because
-// the candidate may resend its request if the first reply was lost.
+// term. Two conditions (paper section 5.4.1):
 //
-// Step 3 adds the second condition from the paper: the candidate's log must
-// be at least as up to date as ours.
+//  1. One vote per term, first come first served; that makes it impossible
+//     for two candidates to both reach a majority in the same term. Voting
+//     again for the same candidate is allowed, because the candidate may
+//     resend its request if the first reply was lost.
+//  2. The election restriction: the candidate's log must be at least as up
+//     to date as ours. A committed entry is on a majority, and a winner
+//     needs votes from a majority; the two majorities share a node, which
+//     refuses any candidate missing that entry. So every leader holds every
+//     committed entry (Leader Completeness), and never overwrites one.
 func (r *Raft) handleRequestVote(m Message) {
-	grant := r.votedFor == None || r.votedFor == m.From
+	grant := (r.votedFor == None || r.votedFor == m.From) &&
+		r.isUpToDate(m.LastLogIndex, m.LastLogTerm)
 	if grant {
 		r.votedFor = m.From
 		// Granting a vote resets our election timer: a candidate we just
@@ -238,6 +414,14 @@ func (r *Raft) handleRequestVote(m Message) {
 		r.resetElectionTimer()
 	}
 	r.send(Message{Type: MsgRequestVoteResponse, To: m.From, Granted: grant})
+}
+
+// isUpToDate reports whether a log ending at (lastIndex, lastTerm) is at
+// least as up to date as ours: a later last term wins; with equal last terms,
+// the longer log wins.
+func (r *Raft) isUpToDate(lastIndex, lastTerm uint64) bool {
+	ourTerm := r.termAt(r.lastIndex())
+	return lastTerm > ourTerm || (lastTerm == ourTerm && lastIndex >= r.lastIndex())
 }
 
 // handleRequestVoteResponse counts votes and makes the candidate leader once
@@ -258,7 +442,12 @@ func (r *Raft) handleRequestVoteResponse(m Message) {
 	}
 }
 
-// handleAppendEntries handles the leader's heartbeat for the current term.
+// handleAppendEntries handles an AppendEntries from the leader of the
+// current term: it accepts the entries only if its log holds the entry just
+// before them (PrevLogIndex, PrevLogTerm). This consistency check, applied
+// to every request, keeps the Log Matching property (paper figure 3): if two
+// logs hold an entry with the same index and term, they are identical up to
+// and including that entry.
 func (r *Raft) handleAppendEntries(m Message) {
 	switch r.state {
 	case Leader:
@@ -273,7 +462,109 @@ func (r *Raft) handleAppendEntries(m Message) {
 		r.leader = m.From
 		r.resetElectionTimer()
 	}
-	r.send(Message{Type: MsgAppendEntriesResponse, To: m.From, Success: true})
+
+	// Consistency check: do we hold the entry just before the new ones?
+	if m.PrevLogIndex > r.lastIndex() {
+		// Our log is too short: tell the leader where it ends.
+		r.send(Message{Type: MsgAppendEntriesResponse, To: m.From, PrevLogIndex: m.PrevLogIndex,
+			ConflictTerm: 0, ConflictIndex: r.lastIndex() + 1})
+		return
+	}
+	if term := r.termAt(m.PrevLogIndex); term != m.PrevLogTerm {
+		// We hold a different entry there. Report its term and where that
+		// term starts in our log, so the leader can skip the whole term.
+		first := m.PrevLogIndex
+		for first > 1 && r.termAt(first-1) == term {
+			first--
+		}
+		r.send(Message{Type: MsgAppendEntriesResponse, To: m.From, PrevLogIndex: m.PrevLogIndex,
+			ConflictTerm: term, ConflictIndex: first})
+		return
+	}
+
+	// Append, keeping what already matches. An entry we already hold with
+	// the same term is the same entry (Log Matching), so we skip it; only a
+	// different term means our entry, and everything after it, is wrong. We
+	// must not truncate on a match: a delayed, older AppendEntries carrying
+	// fewer entries would otherwise erase entries a newer one added.
+	for index, entry := range m.Entries {
+		if entry.Index <= r.lastIndex() {
+			if r.termAt(entry.Index) == entry.Term {
+				continue
+			}
+			r.log = r.log[:entry.Index-1] // drop the conflicting suffix
+		}
+		r.log = append(r.log, m.Entries[index:]...)
+		r.markUnsaved(entry.Index)
+		break
+	}
+	matched := m.PrevLogIndex + uint64(len(m.Entries))
+	// Learn the leader's commit index, but only up to what this request
+	// proved matches the leader: entries past it may be stale leftovers.
+	if newCommit := min(m.Commit, matched); newCommit > r.commit {
+		r.commit = newCommit
+	}
+	r.send(Message{Type: MsgAppendEntriesResponse, To: m.From, Success: true, MatchIndex: matched})
+}
+
+// handleAppendEntriesResponse updates the leader's view of a follower's log.
+func (r *Raft) handleAppendEntriesResponse(m Message) {
+	if r.state != Leader {
+		return // a late response after we stepped down
+	}
+	peer := m.From
+	if m.Success {
+		// Responses can arrive out of order: only ever move forward.
+		r.match[peer] = max(r.match[peer], m.MatchIndex)
+		r.next[peer] = max(r.next[peer], m.MatchIndex+1)
+		if r.maybeCommit() {
+			// Tell followers right away instead of at the next heartbeat.
+			r.broadcastAppend()
+		} else if r.next[peer] <= r.lastIndex() {
+			r.sendAppend(peer) // more to send (the batch was capped)
+		}
+		return
+	}
+	if m.PrevLogIndex != r.next[peer]-1 {
+		return // a rejection of an older request; we already moved on
+	}
+	// Fast backtracking: instead of stepping back one entry per round trip,
+	// skip the follower's whole conflicting term. If we also have entries of
+	// that term, our last one of them is a likely match point; if not, none
+	// of the follower's entries of that term can match ours.
+	next := m.ConflictIndex
+	if m.ConflictTerm != 0 {
+		if last := r.lastIndexOfTerm(m.ConflictTerm); last != 0 {
+			next = last + 1
+		}
+	}
+	// Always move back by at least one, but never behind a known match.
+	r.next[peer] = max(min(next, r.next[peer]-1), r.match[peer]+1)
+	r.sendAppend(peer)
+}
+
+// maybeCommit advances the commit index to the highest index stored on a
+// majority, if that entry is from the current term, and reports whether it
+// moved. The term condition (paper section 5.4.2, figure 8): an entry from an
+// earlier term can be on a majority and still be overwritten by a later
+// leader, so counting replicas is only safe for the current term's entries.
+// Once one of those commits, every entry before it is committed too, because
+// logs that match at an entry match everywhere before it.
+func (r *Raft) maybeCommit() bool {
+	matches := make([]uint64, 0, len(r.peers))
+	for _, peer := range r.peers {
+		matches = append(matches, r.match[peer])
+	}
+	// Sorted from highest to lowest, the quorum-th value is stored on a
+	// majority: quorum nodes have at least that index.
+	slices.Sort(matches)
+	slices.Reverse(matches)
+	candidate := matches[r.quorum()-1]
+	if candidate <= r.commit || r.termAt(candidate) != r.term {
+		return false
+	}
+	r.commit = candidate
+	return true
 }
 
 // campaign starts an election: move to a new term, vote for ourselves, and
@@ -287,7 +578,8 @@ func (r *Raft) campaign() {
 	}
 	for _, peer := range r.peers {
 		if peer != r.id {
-			r.send(Message{Type: MsgRequestVote, To: peer})
+			r.send(Message{Type: MsgRequestVote, To: peer,
+				LastLogIndex: r.lastIndex(), LastLogTerm: r.termAt(r.lastIndex())})
 		}
 	}
 }
@@ -300,6 +592,7 @@ func (r *Raft) becomeFollower(term uint64, leader NodeID) {
 	r.state = Follower
 	r.leader = leader
 	r.votes = nil
+	r.next, r.match = nil, nil
 	r.resetElectionTimer()
 }
 
@@ -317,17 +610,79 @@ func (r *Raft) becomeLeader() {
 	r.leader = r.id
 	r.votes = nil
 	r.heartbeatElapsed = 0
+	// Start optimistic: assume every follower's log matches ours, and let
+	// rejections move next back until it finds the real match point.
+	r.next = make(map[NodeID]uint64, len(r.peers))
+	r.match = make(map[NodeID]uint64, len(r.peers))
+	for _, peer := range r.peers {
+		r.next[peer] = r.lastIndex() + 1
+	}
+	r.match[r.id] = r.lastIndex()
+	// Append a no-op entry of our own term. Entries from earlier terms can
+	// only commit once an entry of the current term commits (see
+	// maybeCommit), so without it they could wait until a client writes. It
+	// also replaces any stale entries past our log on followers.
+	r.appendEntry(Entry{Type: EntryNoop})
 	// Announce the win right away, so other candidates of this term step
 	// down and followers reset their timers.
-	r.broadcastHeartbeat()
+	r.broadcastAppend()
 }
 
-func (r *Raft) broadcastHeartbeat() {
+// broadcastAppend sends every follower an AppendEntries with the entries it
+// is missing, or none (a heartbeat) if it is up to date.
+func (r *Raft) broadcastAppend() {
 	for _, peer := range r.peers {
 		if peer != r.id {
-			r.send(Message{Type: MsgAppendEntries, To: peer})
+			r.sendAppend(peer)
 		}
 	}
+}
+
+// sendAppend sends peer the entries from next[peer] on, at most maxEntries
+// of them, after the entry at next[peer]-1. Until the peer confirms them,
+// later heartbeats resend them: a simple form of retry that also covers
+// lost messages. (A smarter flow control, sending each entry once while
+// a follower keeps up, is a runtime optimization for later.)
+func (r *Raft) sendAppend(peer NodeID) {
+	prev := r.next[peer] - 1
+	end := min(r.lastIndex(), prev+uint64(r.maxEntries))
+	r.send(Message{
+		Type:         MsgAppendEntries,
+		To:           peer,
+		PrevLogIndex: prev,
+		PrevLogTerm:  r.termAt(prev),
+		// Copy: the message must not share memory with our log, which can
+		// later be truncated and overwritten if we become a follower.
+		Entries: slices.Clone(r.log[prev:end]),
+		Commit:  r.commit,
+	})
+}
+
+// lastIndex is the index of the last entry, or 0 for an empty log.
+func (r *Raft) lastIndex() uint64 {
+	return uint64(len(r.log))
+}
+
+// termAt is the term of the entry at index, or 0 for index 0 (the empty
+// prefix before the first entry) and for indexes past the end.
+func (r *Raft) termAt(index uint64) uint64 {
+	if index == 0 || index > r.lastIndex() {
+		return 0
+	}
+	return r.log[index-1].Term
+}
+
+// lastIndexOfTerm is the index of the last entry with the given term, or 0.
+func (r *Raft) lastIndexOfTerm(term uint64) uint64 {
+	for index := r.lastIndex(); index > 0; index-- {
+		switch entryTerm := r.termAt(index); {
+		case entryTerm == term:
+			return index
+		case entryTerm < term:
+			return 0 // terms only grow along the log
+		}
+	}
+	return 0
 }
 
 // resetElectionTimer restarts the election timer with a new random timeout

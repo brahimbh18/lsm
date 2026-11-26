@@ -47,7 +47,7 @@ func TestSingleNodeElectsItself(t *testing.T) {
 	if status := node.Status(); status.State != Leader || status.Term != 1 || status.Leader != 1 {
 		t.Fatalf("Status() = %+v, want leader of term 1", status)
 	}
-	if msgs := node.Messages(); len(msgs) != 0 {
+	if msgs := node.sent(); len(msgs) != 0 {
 		t.Fatalf("a single node sent messages: %v", msgs)
 	}
 }
@@ -69,7 +69,7 @@ func TestElectionTimeoutStartsCampaign(t *testing.T) {
 	if status.State != Candidate || status.Term != 1 {
 		t.Fatalf("after 20 ticks: %+v, want candidate at term 1", status)
 	}
-	msgs := node.Messages()
+	msgs := node.sent()
 	if len(msgs) != 2 {
 		t.Fatalf("sent %v, want one RequestVote to each of the 2 other nodes", msgs)
 	}
@@ -87,7 +87,7 @@ func TestOneVotePerTerm(t *testing.T) {
 		if err := node.Step(Message{Type: MsgRequestVote, From: candidate, To: 1, Term: term}); err != nil {
 			t.Fatal(err)
 		}
-		msgs := node.Messages()
+		msgs := node.sent()
 		if len(msgs) != 1 || msgs[0].Type != MsgRequestVoteResponse || msgs[0].To != candidate {
 			t.Fatalf("reply = %v, want one RequestVoteResponse to %d", msgs, candidate)
 		}
@@ -113,12 +113,12 @@ func TestStaleTermRequestsAreRejectedWithCurrentTerm(t *testing.T) {
 	if err := node.Step(Message{Type: MsgAppendEntries, From: 2, To: 1, Term: 5}); err != nil {
 		t.Fatal(err)
 	}
-	node.Messages()
+	node.sent()
 	for _, request := range []MessageType{MsgRequestVote, MsgAppendEntries} {
 		if err := node.Step(Message{Type: request, From: 3, To: 1, Term: 3}); err != nil {
 			t.Fatal(err)
 		}
-		msgs := node.Messages()
+		msgs := node.sent()
 		if len(msgs) != 1 || msgs[0].Term != 5 || msgs[0].Granted || msgs[0].Success {
 			t.Fatalf("reply to stale %v = %v, want a rejection carrying term 5", request, msgs)
 		}
