@@ -75,12 +75,14 @@ func main() {
 
 	shutdown := make(chan os.Signal, 1)
 	signal.Notify(shutdown, os.Interrupt, syscall.SIGTERM)
+	drained := make(chan struct{})
 	go func() {
 		<-shutdown
 		// Finish in-flight commands (up to 10 s) before the deferred Close.
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
 		_ = srv.Shutdown(ctx)
+		close(drained)
 	}()
 
 	log.Printf("LSM RESP2 server listening on %s", *addr)
@@ -89,6 +91,9 @@ func main() {
 	if err := srv.Serve(listener); err != nil && !errors.Is(err, net.ErrClosed) {
 		log.Fatalf("server error: %v", err)
 	}
+	// Serve returns as soon as Shutdown closes the listener; the database
+	// must stay open until the connections still running have finished.
+	<-drained
 }
 
 func envOrDefault(name, fallback string) string {
