@@ -1,0 +1,287 @@
+package kv
+
+import (
+	"bytes"
+	"context"
+	"fmt"
+	"net"
+	"path/filepath"
+	"reflect"
+	"sync"
+	"testing"
+	"time"
+
+	"lsm/internal/engine"
+	"lsm/internal/raft"
+	"lsm/internal/raftnode"
+	"lsm/internal/transport"
+)
+
+func openDB(t *testing.T, dir string) *engine.DB {
+	t.Helper()
+	db, err := engine.Open(engine.Options{DataDir: dir, SyncPolicy: engine.SyncPolicyNever})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return db
+}
+
+func put(key, value string) Command {
+	return Command{Ops: []Op{{Key: []byte(key), Value: []byte(value)}}}
+}
+
+func TestCommandRoundTrip(t *testing.T) {
+	command := Command{Ops: []Op{
+		{Key: []byte("a"), Value: []byte("1")},
+		{Key: []byte("b"), Delete: true},
+		{Key: []byte("empty"), Value: []byte{}},
+	}}
+	got, err := DecodeCommand(command.Encode())
+	if err != nil || !reflect.DeepEqual(got, command) {
+		t.Fatalf("round trip = %+v, %v; want %+v", got, err, command)
+	}
+	encoded := command.Encode()
+	for cut := range len(encoded) {
+		if _, err := DecodeCommand(encoded[:cut]); err == nil {
+			t.Fatalf("decoding %d of %d bytes succeeded", cut, len(encoded))
+		}
+	}
+}
+
+func TestApplyWritesCommandsAndAppliedIndexTogether(t *testing.T) {
+	db := openDB(t, t.TempDir())
+	defer db.Close()
+	machine, err := New(db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	entries := []raft.Entry{
+		{Index: 1, Term: 1, Type: raft.EntryNoop},
+		{Index: 2, Term: 1, Data: put("a", "1").Encode()},
+		{Index: 3, Term: 1, Data: Command{Ops: []Op{{Key: []byte("a"), Delete: true}, {Key: []byte("b"), Value: []byte("2")}}}.Encode()},
+	}
+	if err := machine.Apply(entries); err != nil {
+		t.Fatal(err)
+	}
+	if machine.Applied() != 3 {
+		t.Fatalf("Applied = %d, want 3", machine.Applied())
+	}
+	if _, ok, _ := machine.Get([]byte("a")); ok {
+		t.Fatal("a still exists after the delete in entry 3")
+	}
+	if value, ok, _ := machine.Get([]byte("b")); !ok || string(value) != "2" {
+		t.Fatalf("Get(b) = %q, %v", value, ok)
+	}
+}
+
+func TestMalformedCommandIsSkippedButCountsAsApplied(t *testing.T) {
+	db := openDB(t, t.TempDir())
+	defer db.Close()
+	machine, _ := New(db)
+	if err := machine.Apply([]raft.Entry{{Index: 1, Term: 1, Data: []byte{0xff}}}); err != nil {
+		t.Fatal(err)
+	}
+	if machine.Applied() != 1 {
+		t.Fatalf("Applied = %d, want 1", machine.Applied())
+	}
+}
+
+func TestCommandsCannotTouchReservedKeys(t *testing.T) {
+	db := openDB(t, t.TempDir())
+	defer db.Close()
+	machine, _ := New(db)
+	evil := put(ReservedPrefix+"applied", "\xff\xff\xff\xff\xff\xff\xff\xff")
+	if err := machine.Apply([]raft.Entry{{Index: 1, Term: 1, Data: evil.Encode()}}); err != nil {
+		t.Fatal(err)
+	}
+	reopened, err := New(db)
+	if err != nil || reopened.Applied() != 1 {
+		t.Fatalf("applied index after a command on a reserved key = %d, %v; want 1", reopened.Applied(), err)
+	}
+	if _, _, err := machine.Get([]byte(ReservedPrefix + "applied")); err != ErrReservedKey {
+		t.Fatalf("Get on a reserved key: err = %v, want %v", err, ErrReservedKey)
+	}
+}
+
+func TestAppliedIndexSurvivesReopen(t *testing.T) {
+	dir := t.TempDir()
+	db := openDB(t, dir)
+	machine, _ := New(db)
+	machine.Apply([]raft.Entry{{Index: 1, Term: 1, Type: raft.EntryNoop}, {Index: 2, Term: 1, Data: put("k", "v").Encode()}})
+	db.Close()
+
+	db = openDB(t, dir)
+	defer db.Close()
+	machine, err := New(db)
+	if err != nil || machine.Applied() != 2 {
+		t.Fatalf("applied after reopen = %d, %v; want 2", machine.Applied(), err)
+	}
+}
+
+func TestWaitApplied(t *testing.T) {
+	db := openDB(t, t.TempDir())
+	defer db.Close()
+	machine, _ := New(db)
+	done := make(chan struct{})
+	reached := make(chan bool, 1)
+	go func() { reached <- machine.WaitApplied(2, done) }()
+	machine.Apply([]raft.Entry{{Index: 1, Term: 1, Type: raft.EntryNoop}})
+	machine.Apply([]raft.Entry{{Index: 2, Term: 1, Type: raft.EntryNoop}})
+	if !<-reached {
+		t.Fatal("WaitApplied(2) returned false after index 2 was applied")
+	}
+	close(done)
+	if machine.WaitApplied(10, done) {
+		t.Fatal("WaitApplied with a closed done channel reported success")
+	}
+}
+
+// TestReplicatedKVCluster runs three nodes, each with its own LSM engine,
+// over real TCP. Writes proposed on the leader appear in every engine, and a
+// restarted node resumes from its stored applied index.
+func TestReplicatedKVCluster(t *testing.T) {
+	ids := []raft.NodeID{1, 2, 3}
+	dir := t.TempDir()
+	addrs := map[raft.NodeID]string{}
+	for _, id := range ids {
+		listener, _ := net.Listen("tcp", "127.0.0.1:0")
+		addrs[id] = listener.Addr().String()
+		listener.Close()
+	}
+	type member struct {
+		node      *raftnode.Node
+		db        *engine.DB
+		machine   *Machine
+		transport *transport.Transport
+	}
+	var mu sync.Mutex
+	members := map[raft.NodeID]*member{}
+	start := func(id raft.NodeID) {
+		t.Helper()
+		peers := map[raft.NodeID]string{}
+		for other, addr := range addrs {
+			if other != id {
+				peers[other] = addr
+			}
+		}
+		db := openDB(t, filepath.Join(dir, fmt.Sprint(id), "db"))
+		machine, err := New(db)
+		if err != nil {
+			t.Fatal(err)
+		}
+		tr, err := transport.Start(transport.Config{ListenAddr: addrs[id], Peers: peers, Logf: func(string, ...any) {},
+			Handler: func(_ uint64, m raft.Message) {
+				mu.Lock()
+				target := members[m.To]
+				mu.Unlock()
+				if target != nil && target.node != nil {
+					target.node.Step(m)
+				}
+			}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		node, err := raftnode.Start(raftnode.Config{ID: id, Peers: ids, Dir: filepath.Join(dir, fmt.Sprint(id), "raft"),
+			TickInterval: 5 * time.Millisecond, Transport: tr.Group(0), StateMachine: machine})
+		if err != nil {
+			t.Fatal(err)
+		}
+		mu.Lock()
+		members[id] = &member{node: node, db: db, machine: machine, transport: tr}
+		mu.Unlock()
+	}
+	stop := func(id raft.NodeID) {
+		mu.Lock()
+		m := members[id]
+		delete(members, id)
+		mu.Unlock()
+		m.node.Stop()
+		m.transport.Close()
+		m.db.Close()
+	}
+	for _, id := range ids {
+		start(id)
+	}
+	defer func() {
+		for _, id := range ids {
+			if members[id] != nil {
+				stop(id)
+			}
+		}
+	}()
+	leaderID := func() raft.NodeID {
+		deadline := time.Now().Add(5 * time.Second)
+		for time.Now().Before(deadline) {
+			mu.Lock()
+			for id, m := range members {
+				if m.node.Status().State == raft.Leader {
+					mu.Unlock()
+					return id
+				}
+			}
+			mu.Unlock()
+			time.Sleep(5 * time.Millisecond)
+		}
+		t.Fatal("no leader")
+		return raft.None
+	}
+	propose := func(command Command) {
+		t.Helper()
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if err := members[leaderID()].node.Propose(ctx, command.Encode()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for index := range 20 {
+		propose(put(fmt.Sprintf("key-%02d", index), fmt.Sprintf("value-%d", index)))
+	}
+	propose(Command{Ops: []Op{{Key: []byte("key-00"), Delete: true}}})
+
+	check := func(id raft.NodeID) bool {
+		m := members[id]
+		if _, ok, _ := m.machine.Get([]byte("key-00")); ok {
+			return false
+		}
+		for index := 1; index < 20; index++ {
+			value, ok, _ := m.machine.Get(fmt.Appendf(nil, "key-%02d", index))
+			if !ok || !bytes.Equal(value, fmt.Appendf(nil, "value-%d", index)) {
+				return false
+			}
+		}
+		return true
+	}
+	waitAll := func() {
+		t.Helper()
+		deadline := time.Now().Add(5 * time.Second)
+		for time.Now().Before(deadline) {
+			ok := true
+			for _, id := range ids {
+				ok = ok && check(id)
+			}
+			if ok {
+				return
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+		t.Fatal("engines did not converge")
+	}
+	waitAll()
+
+	// Restart a follower: it resumes from its stored applied index.
+	var follower raft.NodeID
+	for _, id := range ids {
+		if id != leaderID() {
+			follower = id
+			break
+		}
+	}
+	applied := members[follower].machine.Applied()
+	stop(follower)
+	start(follower)
+	if got := members[follower].machine.Applied(); got != applied {
+		t.Fatalf("applied after restart = %d, want %d (stored with the data)", got, applied)
+	}
+	propose(put("after-restart", "x"))
+	waitAll()
+}
