@@ -30,6 +30,14 @@ func get(t *testing.T, db *DB, key []byte) ([]byte, bool) {
 	return value, ok
 }
 
+// noCompactionOptions is testOptions with compaction disabled, for tests
+// that need every flushed memtable to stay its own L0 table.
+func noCompactionOptions(directory string) Options {
+	options := testOptions(directory)
+	options.CompactionPolicy = compaction.CompactionPolicy{L0TargetBytes: 1 << 40, L0FileTrigger: 1 << 30, LevelMultiplier: 10}
+	return options
+}
+
 func testOptions(directory string) Options {
 	return Options{
 		DataDir:         directory,
@@ -1376,11 +1384,13 @@ func TestCompactionKeepsOutputWhenManifestInstallFails(t *testing.T) {
 // block is reported by the read that hits it, not at startup.
 func TestCorruptBlockIsReportedOnReadNotOpen(t *testing.T) {
 	directory := t.TempDir()
-	db, err := Open(testOptions(directory))
+	db, err := Open(noCompactionOptions(directory))
 	if err != nil {
 		t.Fatal(err)
 	}
 	// Each write fills the 10-byte memtable, so each key gets its own table.
+	// Compaction is off: it could merge several keys into the table corrupted
+	// below, and then more than one read would (correctly) fail.
 	for index := 0; index < 5; index++ {
 		if err := db.Put([]byte(fmt.Sprintf("key-%d", index)), []byte("value")); err != nil {
 			t.Fatal(err)
@@ -1408,7 +1418,7 @@ func TestCorruptBlockIsReportedOnReadNotOpen(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	db, err = Open(testOptions(directory))
+	db, err = Open(noCompactionOptions(directory))
 	if err != nil {
 		t.Fatalf("Open() with a corrupt data block error = %v", err)
 	}
