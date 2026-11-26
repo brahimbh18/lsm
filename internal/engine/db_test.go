@@ -2156,3 +2156,227 @@ func TestRecoveryRespectsMemtableLimit(t *testing.T) {
 		t.Fatalf("sequence = %d, want %d", db.lastSequence, sequence)
 	}
 }
+
+func TestFlushWritesMemtableToTables(t *testing.T) {
+	db, err := Open(Options{DataDir: t.TempDir(), CompactionPolicy: neverCompact})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if err := db.Flush(); err != nil { // nothing to flush
+		t.Fatal(err)
+	}
+	if err := db.Put([]byte("k"), []byte("v")); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	db.mu.RLock()
+	tables, activeLen := len(db.manifest.Tables), db.active.table.Len()
+	db.mu.RUnlock()
+	if tables != 1 || activeLen != 0 {
+		t.Fatalf("after Flush: %d tables, %d memtable entries; want 1, 0", tables, activeLen)
+	}
+	if value, ok := get(t, db, []byte("k")); !ok || string(value) != "v" {
+		t.Fatalf("Get(k) = %q, %v", value, ok)
+	}
+}
+
+func TestCheckpointIsAConsistentIndependentCopy(t *testing.T) {
+	directory, checkpoint := t.TempDir(), filepath.Join(t.TempDir(), "checkpoint")
+	db, err := Open(Options{DataDir: directory, CompactionPolicy: neverCompact})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	for key, value := range map[string]string{"a": "1", "b": "2"} {
+		if err := db.Put([]byte(key), []byte(value)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := db.Checkpoint(checkpoint); err != nil {
+		t.Fatal(err)
+	}
+
+	// Tables are hard links: same file on disk, no copy.
+	db.mu.RLock()
+	id := db.manifest.Tables[0].ID
+	db.mu.RUnlock()
+	name := fmt.Sprintf("%06d.sst", id)
+	original, err := os.Stat(filepath.Join(directory, "tables", name))
+	if err != nil {
+		t.Fatal(err)
+	}
+	linked, err := os.Stat(filepath.Join(checkpoint, "tables", name))
+	if err != nil || !os.SameFile(original, linked) {
+		t.Fatalf("checkpoint table is not a hard link of the original (error %v)", err)
+	}
+
+	// Change the original afterwards and compact its tables away.
+	if err := db.Put([]byte("a"), []byte("changed")); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Delete([]byte("b")); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Put([]byte("c"), []byte("3")); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	compactOnce(t, db, compactL0)
+	if _, err := os.Stat(filepath.Join(directory, "tables", name)); !os.IsNotExist(err) {
+		t.Fatalf("original table was not compacted away (stat error %v)", err)
+	}
+
+	snapshot, err := Open(Options{DataDir: checkpoint})
+	if err != nil {
+		t.Fatalf("Open(checkpoint) error = %v", err)
+	}
+	defer snapshot.Close()
+	for key, want := range map[string]string{"a": "1", "b": "2"} {
+		if value, ok := get(t, snapshot, []byte(key)); !ok || string(value) != want {
+			t.Fatalf("checkpoint Get(%s) = %q, %v; want %q", key, value, ok, want)
+		}
+	}
+	if _, ok := get(t, snapshot, []byte("c")); ok {
+		t.Fatal("checkpoint contains a write made after it was taken")
+	}
+	if value, ok := get(t, db, []byte("a")); !ok || string(value) != "changed" {
+		t.Fatalf("original Get(a) = %q, %v", value, ok)
+	}
+}
+
+func TestCheckpointRefusesNonEmptyDirectory(t *testing.T) {
+	db, err := Open(Options{DataDir: t.TempDir()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	target := t.TempDir()
+	if err := os.WriteFile(filepath.Join(target, "existing"), nil, 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Checkpoint(target); !errors.Is(err, ErrCheckpointExists) {
+		t.Fatalf("Checkpoint() error = %v, want %v", err, ErrCheckpointExists)
+	}
+}
+
+func TestCheckpointCopiesWhenLinkingFails(t *testing.T) {
+	directory, checkpoint := t.TempDir(), filepath.Join(t.TempDir(), "checkpoint")
+	db, err := Open(Options{DataDir: directory})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if err := db.Put([]byte("k"), []byte("v")); err != nil {
+		t.Fatal(err)
+	}
+	linkFile = func(string, string) error { return errors.New("cross-device link") }
+	t.Cleanup(func() { linkFile = os.Link })
+	if err := db.Checkpoint(checkpoint); err != nil {
+		t.Fatal(err)
+	}
+	files, _ := filepath.Glob(filepath.Join(checkpoint, "tables", "*.sst"))
+	if len(files) != 1 {
+		t.Fatalf("checkpoint tables = %v", files)
+	}
+	copied, _ := os.Stat(files[0])
+	original, _ := os.Stat(filepath.Join(directory, "tables", filepath.Base(files[0])))
+	if os.SameFile(copied, original) {
+		t.Fatal("expected a copy, got a link")
+	}
+	snapshot, err := Open(Options{DataDir: checkpoint})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer snapshot.Close()
+	if value, ok := get(t, snapshot, []byte("k")); !ok || string(value) != "v" {
+		t.Fatalf("checkpoint Get(k) = %q, %v", value, ok)
+	}
+}
+
+// waitForPending waits until n write requests are queued behind the leader.
+func waitForPending(t *testing.T, db *DB, n int) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		db.writeMu.Lock()
+		queued := len(db.pending)
+		db.writeMu.Unlock()
+		if queued >= n {
+			return
+		}
+		time.Sleep(time.Millisecond)
+	}
+	t.Fatalf("fewer than %d write requests queued", n)
+}
+
+func TestFlushWaitsForRotationWhenNotGroupLeader(t *testing.T) {
+	db, err := Open(Options{DataDir: t.TempDir()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Cleanups run last-registered first: the hooks are released before Close,
+	// so a failing test cannot leave the write leader blocked forever.
+	t.Cleanup(func() { _ = db.Close() })
+
+	// 1. A write leads a group and is held in its WAL append.
+	appendStarted, releaseAppend := make(chan struct{}), make(chan struct{})
+	var releaseAppendOnce sync.Once
+	t.Cleanup(func() { releaseAppendOnce.Do(func() { close(releaseAppend) }) })
+	var appendCalls atomic.Int32
+	db.appendEntryHook = func(log *wal.WAL, entry memtable.Entry) error {
+		if appendCalls.Add(1) == 1 {
+			close(appendStarted)
+			<-releaseAppend
+		}
+		return log.AppendEntry(entry)
+	}
+	go func() { _ = db.Put([]byte("first"), []byte("1")) }()
+	<-appendStarted
+
+	// 2. A write and then a Flush queue behind it, so the write leads the
+	// next group and the Flush is a follower in that group.
+	go func() { _ = db.Put([]byte("second"), []byte("2")) }()
+	waitForPending(t, db, 1)
+	flushDone := make(chan error, 1)
+	go func() { flushDone <- db.Flush() }()
+	waitForPending(t, db, 2)
+
+	// 3. Hold the rotation that the Flush asked for.
+	rotationStarted, releaseRotation := make(chan struct{}), make(chan struct{})
+	var releaseRotationOnce sync.Once
+	t.Cleanup(func() { releaseRotationOnce.Do(func() { close(releaseRotation) }) })
+	db.newStateHook = func(id uint64, existing *wal.WAL) (*memTableState, error) {
+		close(rotationStarted)
+		<-releaseRotation
+		return db.newState(id, existing)
+	}
+	releaseAppendOnce.Do(func() { close(releaseAppend) })
+	select {
+	case <-rotationStarted:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the group with the Flush request never rotated")
+	}
+
+	// Flush must not return while the memtable it must flush is unrotated.
+	select {
+	case err := <-flushDone:
+		t.Fatalf("Flush returned (err %v) before its rotation finished", err)
+	case <-time.After(200 * time.Millisecond):
+	}
+	releaseRotationOnce.Do(func() { close(releaseRotation) })
+	if err := <-flushDone; err != nil {
+		t.Fatalf("Flush() error = %v", err)
+	}
+
+	db.mu.RLock()
+	activeLen, frozen := db.active.table.Len(), len(db.frozenMemtables)
+	db.mu.RUnlock()
+	if activeLen != 0 || frozen != 0 {
+		t.Fatalf("after Flush: active memtable has %d entries, %d frozen; want 0, 0", activeLen, frozen)
+	}
+}

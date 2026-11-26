@@ -11,7 +11,10 @@ import (
 // be committed by a write group.
 type writeRequest struct {
 	entries []memtable.Entry
-	err     error
+	// flush asks the leader to rotate the active memtable after this group
+	// even if it is not full, so its contents get flushed.
+	flush bool
+	err   error
 	// wake receives true when this request's goroutine must lead the next
 	// group, or false once another leader has committed the request.
 	wake chan bool
@@ -78,8 +81,21 @@ func (db *DB) Write(batch *Batch) error {
 //
 // Only the leader touches the WAL, memtable, and rotation, so no lock is held
 // across the write path, and Close waits for the current leader to finish.
+// Flush writes everything written so far to SSTables: it rotates the active
+// memtable (if it holds anything) and waits until every queued flush, and any
+// compaction they trigger, has finished.
+func (db *DB) Flush() error {
+	if err := db.submit(&writeRequest{flush: true, wake: make(chan bool, 1)}); err != nil {
+		return err
+	}
+	return db.WaitForFlushes()
+}
+
 func (db *DB) write(entries []memtable.Entry) error {
-	request := &writeRequest{entries: entries, wake: make(chan bool, 1)}
+	return db.submit(&writeRequest{entries: entries, wake: make(chan bool, 1)})
+}
+
+func (db *DB) submit(request *writeRequest) error {
 	db.writeMu.Lock()
 	if db.writesClosed {
 		db.writeMu.Unlock()
@@ -119,24 +135,58 @@ func (db *DB) write(entries []memtable.Entry) error {
 }
 
 // commitGroup makes a group of writes durable and visible, completes every
-// request in it, and rotates the memtable if it is full. It returns only a
-// rotation error, which goes to the leader, as it previously went to the
-// writer that filled the memtable.
-func (db *DB) commitGroup(group []*writeRequest, leader *writeRequest) error {
+// request in it, and rotates the memtable if it is full or a request asked
+// for a flush. It returns only a rotation error, which goes to the leader, as
+// it previously went to the writer that filled the memtable.
+//
+// Write requests complete as soon as their entries are visible. Flush
+// requests complete only after the rotation (see the deferred function):
+// Flush then waits for queued flushes, so waking it before the rotation has
+// queued the memtable would let it return while the data is still in memory.
+func (db *DB) commitGroup(group []*writeRequest, leader *writeRequest) (rotateErr error) {
 	finish := func(err error) {
 		for _, request := range group {
 			request.err = err
-			if request != leader {
+			if request != leader && !request.flush {
 				request.wake <- false
 			}
 		}
 	}
+	defer func() {
+		for _, request := range group {
+			if !request.flush {
+				continue
+			}
+			if request.err == nil {
+				request.err = rotateErr
+			}
+			if request != leader {
+				request.wake <- false
+			}
+		}
+	}()
 
 	count := 0
-	batches := make([][]memtable.Entry, len(group))
-	for index, request := range group {
+	flush := false
+	batches := make([][]memtable.Entry, 0, len(group))
+	for _, request := range group {
 		count += len(request.entries)
-		batches[index] = request.entries
+		flush = flush || request.flush
+		if len(request.entries) > 0 {
+			batches = append(batches, request.entries)
+		}
+	}
+	if count == 0 {
+		// Only flush requests: nothing to write.
+		db.mu.Lock()
+		err := db.checkWritableLocked()
+		active := db.active
+		db.mu.Unlock()
+		finish(err)
+		if err != nil || active.table.Len() == 0 {
+			return nil
+		}
+		return db.rotate(active)
 	}
 
 	db.mu.Lock()
@@ -193,7 +243,7 @@ func (db *DB) commitGroup(group []*writeRequest, leader *writeRequest) error {
 	db.mu.Unlock()
 	finish(nil)
 
-	if !active.table.IsFull() {
+	if !active.table.IsFull() && !flush {
 		return nil
 	}
 	return db.rotate(active)
