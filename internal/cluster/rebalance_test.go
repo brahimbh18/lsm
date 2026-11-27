@@ -67,7 +67,14 @@ func (c *testCluster) waitPlacement(nodes []raft.NodeID, want int, timeout time.
 				for id, node := range c.nodes {
 					if g := node.Shard(descriptor.ID); g != nil {
 						st := g.Status()
-						line += fmt.Sprintf(" n%d(%s t%d L%d v%v l%v)", id, st.State, st.Term, st.Leader, st.Voters, st.Learners)
+						running := "running"
+						select {
+						case <-node.group(descriptor.ID).node.Done():
+							running = "STOPPED"
+						default:
+						}
+						line += fmt.Sprintf(" n%d(%s t%d L%d v%v l%v last=%d commit=%d %s)", id, st.State, st.Term,
+							st.Leader, st.Voters, st.Learners, st.LastIndex, st.Commit, running)
 					}
 				}
 				c.t.Log(line)
@@ -95,7 +102,7 @@ func TestNewNodeGetsReplicasAndRemovedNodeLosesThem(t *testing.T) {
 	// Add node 4: it receives replicas until the load is even.
 	node, err := Start(Config{ID: 4, RaftAddrs: c.raftAddrs, ClientAddrs: c.clientAddrs,
 		RaftListen: c.raftAddrs[4], ClientListen: c.clientAddrs[4], Join: true,
-		DataDir: c.dir + "/4", TickInterval: 5 * time.Millisecond, SplitKeys: c.splitKeys, Logf: func(string, ...any) {}})
+		DataDir: c.dir + "/4", TickInterval: 5 * time.Millisecond, SplitKeys: c.splitKeys, Logf: testLogf(c.t)})
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"os"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -66,7 +67,7 @@ func (c *testCluster) start(id raft.NodeID) {
 		RaftListen: c.raftAddrs[id], ClientListen: c.clientAddrs[id],
 		DataDir: filepath.Join(c.dir, fmt.Sprint(id)), TickInterval: 5 * time.Millisecond,
 		SnapshotEvery: c.snapshotEvery, SplitKeys: c.splitKeys, TLS: c.tls[id], Password: c.password, AdvertisedClientAddrs: c.advertised,
-		Logf: func(string, ...any) {}})
+		Logf: testLogf(c.t)})
 	if err != nil {
 		c.t.Fatal(err)
 	}
@@ -453,4 +454,13 @@ func TestFailedStartReturnsAnErrorAndReleasesItsPorts(t *testing.T) {
 		t.Fatalf("the failed start kept its Raft port: %v", err)
 	}
 	listener.Close()
+}
+
+// testLogf returns the Logf for test nodes: silent, unless LSM_TEST_LOG is
+// set (then node logs go to the test log, for debugging a failure).
+func testLogf(t *testing.T) func(string, ...any) {
+	if os.Getenv("LSM_TEST_LOG") == "" {
+		return func(string, ...any) {}
+	}
+	return func(format string, args ...any) { t.Logf(format, args...) }
 }

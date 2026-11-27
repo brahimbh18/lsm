@@ -834,6 +834,13 @@ func (r *Raft) handleAppendEntriesResponse(m Message) {
 		if last := r.lastIndexOfTerm(m.ConflictTerm); last != 0 {
 			next = last + 1
 		}
+	} else if m.ConflictIndex <= r.match[peer] {
+		// The follower's log ends before entries we knew it had: it lost
+		// them (its state was deleted and it came back empty under the
+		// same ID). Stop trusting the old match index, or we could never
+		// back up past it. Lowering match is always safe: commit never
+		// moves back, and at worst we resend entries it already has.
+		r.match[peer] = m.ConflictIndex - 1
 	}
 	// Always move back by at least one, but never behind a known match.
 	r.next[peer] = max(min(next, r.next[peer]-1), r.match[peer]+1)
