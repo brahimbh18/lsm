@@ -204,6 +204,15 @@ example environment file.
   `--tls-ca certs/ca.pem --tls-cert certs/node-N.pem --tls-key certs/node-N-key.pem`
   and `LSM_PASSWORD=...`. Clients: `redis-cli --tls --cacert certs/ca.pem -a <password>`.
 
+- **Kubernetes:** `deploy/k8s/lsm.yaml` (StatefulSet, probes, services) and
+  `deploy/k8s/kind-test.sh` (end-to-end test on kind); see `deploy/k8s/README.md`.
+- **Behind a load balancer or NodePort:** `--advertise-clients` sets the
+  addresses outside clients are redirected to.
+- **Probes:** `--health-listen :8080` serves `/livez` and `/readyz`.
+
+Systems that run clusters (a control plane) can rely on
+[docs/integration.md](docs/integration.md).
+
 `go run ./cmd/lsm-chaos --binary <lsm-node binary> --nodes 5 --duration 60s`
 kills nodes at random while writing, then verifies every acknowledged write.
 

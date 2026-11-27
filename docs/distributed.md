@@ -114,6 +114,23 @@ command but `PING`; nodes use the password for their requests to each other.
 | `SHARD ADD/REMOVE <id> <node>` | change a group's members (used by the coordinator) |
 | `SHARD SPLIT <id> <hex key> <child> <peers>` | split a shard (used by the coordinator) |
 | `AUTH [default] <password>` | authenticate the connection |
+| `INTERNAL` | mark the connection as another node's: its redirects carry internal addresses |
+
+`CLUSTER ADD` takes an optional fifth argument, the node's advertised client
+address.
+
+## Addresses and probes
+
+`--clients` lists each node's client port as the other nodes reach it.
+`--advertise-clients` optionally lists the addresses clients outside the
+nodes' network use: clients are redirected there, while nodes, which send
+`INTERNAL` on their connections, are redirected to the internal ones.
+
+`--health-listen` serves `GET /livez` and `GET /readyz` (see
+[integration.md](integration.md)). A leader cut off from the majority keeps
+believing it leads until it hears of a newer term, so readiness also checks
+Raft's `QuorumActive`: whether a majority answered the leader during the
+last election timeout.
 
 ## Testing
 
@@ -133,12 +150,16 @@ command but `PING`; nodes use the password for their requests to each other.
 
 - **Placement:** balances replica counts only, not data size, load, or leaders.
 - **Shards:** split but never merge.
-- **Addresses:** each node has one client address, used both in redirects and
-  by other nodes, so it must be reachable from both (the compose file uses
-  host networking for this reason).
+- **Addresses:** one internal and one advertised client address per node. The
+  compose file uses host networking rather than advertised addresses.
 - **Membership:** single-step changes only (no joint consensus).
 - **Removal detection:** a removed node learns it was removed by asking the
   meta leader once it stops hearing from one.
+- **Re-added replicas:** a node that deleted its copy of a shard and is later
+  given the shard again starts empty under the same node ID. Raft handles a
+  follower that lost its log (the leader backs up past its old match index),
+  but a voter that loses state in general is not safe in Raft: operators must
+  replace a node that lost its data directory with a new ID.
 - **Unverified:** behavior under power loss (as opposed to process crashes) for
   the split and snapshot-install paths beyond the fsync ordering described
   above.

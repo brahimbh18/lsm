@@ -1,0 +1,110 @@
+# A three-node lsm cluster on Kubernetes (>= 1.31: StatefulSet start
+# ordinals and the pod-index label).
+#
+#   kubectl apply -f deploy/k8s/lsm.yaml
+#   kubectl run -it --rm cli --image=redis:7 --restart=Never -- redis-cli -c -h lsm-client SET hello world
+#
+# Optional password: create the secret before applying (or restart the pods after):
+#   kubectl create secret generic lsm-auth --from-literal=password=change-me
+#
+# Pods are lsm-1, lsm-2, lsm-3; node ID = pod ordinal. Every node is listed
+# by its stable DNS name, so a pod that restarts with a new IP is found
+# again. Scaling is not automatic: see deploy/k8s/README.md.
+---
+# Stable DNS names for the nodes (lsm-1.lsm, ...), also while they start:
+# nodes must reach each other before any of them is ready.
+apiVersion: v1
+kind: Service
+metadata:
+  name: lsm
+  labels: {app: lsm}
+spec:
+  clusterIP: None
+  publishNotReadyAddresses: true
+  selector: {app: lsm}
+  ports:
+  - {name: raft, port: 7001}
+  - {name: client, port: 6380}
+---
+# One address for clients inside the cluster: any ready node, which
+# redirects (MOVED) to the right one by its stable name.
+apiVersion: v1
+kind: Service
+metadata:
+  name: lsm-client
+  labels: {app: lsm}
+spec:
+  selector: {app: lsm}
+  ports:
+  - {name: client, port: 6380}
+---
+# Keep a majority up during voluntary disruptions (node drains).
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: lsm
+spec:
+  maxUnavailable: 1
+  selector:
+    matchLabels: {app: lsm}
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: lsm
+spec:
+  serviceName: lsm
+  replicas: 3
+  # Raft node IDs start at 1 (0 means "no node").
+  ordinals: {start: 1}
+  # Start all pods at once: one node alone cannot elect a leader, so
+  # waiting for each pod to be ready before the next would never finish.
+  podManagementPolicy: Parallel
+  selector:
+    matchLabels: {app: lsm}
+  template:
+    metadata:
+      labels: {app: lsm}
+    spec:
+      terminationGracePeriodSeconds: 30
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        fsGroup: 10001
+      containers:
+      - name: lsm
+        image: lsm:latest
+        imagePullPolicy: IfNotPresent
+        ports:
+        - {name: raft, containerPort: 7001}
+        - {name: client, containerPort: 6380}
+        - {name: health, containerPort: 8080}
+        env:
+        - name: LSM_ID
+          valueFrom:
+            fieldRef: {fieldPath: "metadata.labels['apps.kubernetes.io/pod-index']"}
+        - {name: LSM_RAFT, value: "1=lsm-1.lsm:7001,2=lsm-2.lsm:7001,3=lsm-3.lsm:7001"}
+        - {name: LSM_CLIENTS, value: "1=lsm-1.lsm:6380,2=lsm-2.lsm:6380,3=lsm-3.lsm:6380"}
+        - {name: LSM_DATA_DIR, value: /data}
+        - {name: LSM_HEALTH_LISTEN, value: ":8080"}
+        - name: LSM_PASSWORD
+          valueFrom:
+            secretKeyRef: {name: lsm-auth, key: password, optional: true}
+        readinessProbe:
+          httpGet: {path: /readyz, port: health}
+          periodSeconds: 2
+          failureThreshold: 3
+        livenessProbe:
+          httpGet: {path: /livez, port: health}
+          periodSeconds: 10
+          failureThreshold: 6
+        resources:
+          requests: {cpu: 100m, memory: 128Mi}
+        volumeMounts:
+        - {name: data, mountPath: /data}
+  volumeClaimTemplates:
+  - metadata: {name: data}
+    spec:
+      accessModes: [ReadWriteOnce]
+      resources:
+        requests: {storage: 1Gi}
