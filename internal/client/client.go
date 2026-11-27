@@ -41,6 +41,9 @@ type Client struct {
 	TLS *tls.Config
 	// Password, if set, is sent with AUTH on every new connection.
 	Password string
+	// Internal marks connections as coming from another node (INTERNAL),
+	// so redirects carry the nodes' internal addresses.
+	Internal bool
 
 	mu     sync.Mutex
 	leader string // last address that answered without redirecting
@@ -70,7 +73,7 @@ func New(seeds ...string) *Client {
 // WithSeeds returns a client with the same settings that starts from other
 // addresses and shares this client's open connections.
 func (c *Client) WithSeeds(seeds ...string) *Client {
-	return &Client{seeds: seeds, Timeout: c.Timeout, TLS: c.TLS, Password: c.Password, pool: c.pool}
+	return &Client{seeds: seeds, Timeout: c.Timeout, TLS: c.TLS, Password: c.Password, Internal: c.Internal, pool: c.pool}
 }
 
 // Do sends one command, following redirects and retrying transient failures.
@@ -248,6 +251,12 @@ func (c *Client) dial(addr string) (*conn, Reply, error) {
 		if err != nil || reply.Kind == '-' {
 			cn.Close()
 			return nil, reply, err
+		}
+	}
+	if c.Internal {
+		if _, err := cn.do(encode([]string{"INTERNAL"})); err != nil {
+			cn.Close()
+			return nil, Reply{}, err
 		}
 	}
 	return cn, Reply{}, nil

@@ -24,11 +24,14 @@ type Store interface {
 
 // ClusterAdmin is implemented by stores that manage cluster membership:
 //
-//	CLUSTER ADD <id> <raft addr> <client addr>   add a node (as a learner, promoted when caught up)
+//	CLUSTER ADD <id> <raft addr> <client addr> [<public addr>]
+//	                                             add a node (as a learner, promoted when caught up);
+//	                                             the public address, if given, is what clients outside
+//	                                             the nodes' network are redirected to
 //	CLUSTER REMOVE <id>                          remove a node
 //	CLUSTER MEMBERS                              "id role address" per member
 type ClusterAdmin interface {
-	AddNode(id uint64, raftAddr, clientAddr string) error
+	AddNode(id uint64, raftAddr, clientAddr, publicAddr string) error
 	RemoveNode(id uint64) error
 	Members() string
 }
@@ -182,6 +185,7 @@ func (s *Server) serveConn(conn net.Conn) {
 	readBuf := make([]byte, s.cfg.ReadBufferSize)
 	out := make([]byte, 0, s.cfg.ReadBufferSize)
 	authenticated := s.cfg.Password == ""
+	internal := false // set by INTERNAL
 	for {
 		if s.stopping.Load() {
 			return // shutting down: the previous command was answered
@@ -204,8 +208,14 @@ func (s *Server) serveConn(conn net.Conn) {
 				if !authenticated || isAuth(result.Command) {
 					out, authenticated, answered = s.auth(result.Command, out, authenticated)
 				}
+				if !answered && strings.EqualFold(string(result.Command.Name), "INTERNAL") {
+					// Another node: redirects on this connection carry internal
+					// addresses (see Config.AdvertisedClientAddrs in cluster).
+					internal, answered = true, true
+					out = protocol.SimpleString(out, []byte("OK"))
+				}
 				if !answered {
-					out, closeAfter = s.dispatch(result.Command, out)
+					out, closeAfter = s.dispatchConn(result.Command, out, internal)
 				}
 				buf = buf[result.Consumed:]
 				if closeAfter {
@@ -270,10 +280,17 @@ func (s *Server) auth(cmd protocol.Command, out []byte, authenticated bool) ([]b
 //	DEL key        delete a key; replies 1 if it existed, else 0
 //	PING           health check; replies +PONG
 func (s *Server) dispatch(cmd protocol.Command, out []byte) ([]byte, bool) {
+	return s.dispatchConn(cmd, out, false)
+}
+
+// dispatchConn is dispatch for a connection that may be internal (another
+// node, see INTERNAL): redirects to internal connections carry the nodes'
+// internal addresses.
+func (s *Server) dispatchConn(cmd protocol.Command, out []byte, internal bool) ([]byte, bool) {
 	name := string(cmd.Name)
 	switch name {
 	case "CLUSTER":
-		return s.cluster(cmd, out), false
+		return s.cluster(cmd, out, internal), false
 	case "SHARD":
 		admin, ok := s.store.(ShardAdmin)
 		if !ok {
@@ -281,7 +298,7 @@ func (s *Server) dispatch(cmd protocol.Command, out []byte) ([]byte, bool) {
 		}
 		reply, err := admin.ShardCommand(cmd.Args)
 		if err != nil {
-			return storeError(out, err), false
+			return storeError(out, err, internal), false
 		}
 		return protocol.Bulk(out, []byte(reply)), false
 	case "SHARDS":
@@ -306,7 +323,7 @@ func (s *Server) dispatch(cmd protocol.Command, out []byte) ([]byte, bool) {
 			return wrongArgs(out, name), false
 		}
 		if err := s.store.Put(cmd.Args[0], cmd.Args[1]); err != nil {
-			return storeError(out, err), false
+			return storeError(out, err, internal), false
 		}
 		return protocol.SimpleString(out, []byte("OK")), false
 	case "GET":
@@ -315,7 +332,7 @@ func (s *Server) dispatch(cmd protocol.Command, out []byte) ([]byte, bool) {
 		}
 		value, ok, err := s.store.Get(cmd.Args[0])
 		if err != nil {
-			return storeError(out, err), false
+			return storeError(out, err, internal), false
 		}
 		if !ok {
 			return protocol.NullBulk(out), false
@@ -327,13 +344,13 @@ func (s *Server) dispatch(cmd protocol.Command, out []byte) ([]byte, bool) {
 		}
 		_, ok, err := s.store.Get(cmd.Args[0])
 		if err != nil {
-			return storeError(out, err), false
+			return storeError(out, err, internal), false
 		}
 		if !ok {
 			return protocol.Integer(out, 0), false
 		}
 		if err := s.store.Delete(cmd.Args[0]); err != nil {
-			return storeError(out, err), false
+			return storeError(out, err, internal), false
 		}
 		return protocol.Integer(out, 1), false
 	default:
@@ -342,7 +359,7 @@ func (s *Server) dispatch(cmd protocol.Command, out []byte) ([]byte, bool) {
 }
 
 // cluster runs a CLUSTER subcommand.
-func (s *Server) cluster(cmd protocol.Command, out []byte) []byte {
+func (s *Server) cluster(cmd protocol.Command, out []byte, internal bool) []byte {
 	admin, ok := s.store.(ClusterAdmin)
 	if !ok {
 		return protocol.Error(out, []byte("ERR CLUSTER is not available on this server"))
@@ -357,13 +374,17 @@ func (s *Server) cluster(cmd protocol.Command, out []byte) []byte {
 	switch sub := strings.ToUpper(string(cmd.Args[0])); {
 	case sub == "MEMBERS" && len(cmd.Args) == 1:
 		return protocol.Bulk(out, []byte(admin.Members()))
-	case sub == "ADD" && len(cmd.Args) == 4:
+	case sub == "ADD" && (len(cmd.Args) == 4 || len(cmd.Args) == 5):
 		id, ok := parseID(cmd.Args[1])
 		if !ok {
 			return protocol.Error(out, []byte("ERR node ID must be a positive number"))
 		}
-		if err := admin.AddNode(id, string(cmd.Args[2]), string(cmd.Args[3])); err != nil {
-			return storeError(out, err)
+		public := ""
+		if len(cmd.Args) == 5 {
+			public = string(cmd.Args[4])
+		}
+		if err := admin.AddNode(id, string(cmd.Args[2]), string(cmd.Args[3]), public); err != nil {
+			return storeError(out, err, internal)
 		}
 		return protocol.SimpleString(out, []byte("OK"))
 	case sub == "REMOVE" && len(cmd.Args) == 2:
@@ -372,11 +393,11 @@ func (s *Server) cluster(cmd protocol.Command, out []byte) []byte {
 			return protocol.Error(out, []byte("ERR node ID must be a positive number"))
 		}
 		if err := admin.RemoveNode(id); err != nil {
-			return storeError(out, err)
+			return storeError(out, err, internal)
 		}
 		return protocol.SimpleString(out, []byte("OK"))
 	default:
-		return protocol.Error(out, []byte("ERR usage: CLUSTER ADD <id> <raft addr> <client addr> | CLUSTER REMOVE <id> | CLUSTER MEMBERS"))
+		return protocol.Error(out, []byte("ERR usage: CLUSTER ADD <id> <raft addr> <client addr> [<public addr>] | CLUSTER REMOVE <id> | CLUSTER MEMBERS"))
 	}
 }
 
@@ -391,7 +412,18 @@ type RESPError interface {
 	RESP() string
 }
 
-func storeError(out []byte, err error) []byte {
+// RedirectError is a RESPError whose text depends on who asks: internal
+// connections (other nodes) get internal addresses, clients get public ones.
+type RedirectError interface {
+	RESPError
+	RESPFor(internal bool) string
+}
+
+func storeError(out []byte, err error, internal bool) []byte {
+	var redirect RedirectError
+	if errors.As(err, &redirect) {
+		return protocol.Error(out, []byte(redirect.RESPFor(internal)))
+	}
 	var respErr RESPError
 	if errors.As(err, &respErr) {
 		return protocol.Error(out, []byte(respErr.RESP()))

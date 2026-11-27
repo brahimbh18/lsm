@@ -48,7 +48,8 @@ import (
 func main() {
 	id := flag.Uint64("id", 0, "this node's ID (a key in --raft and --clients)")
 	raftList := flag.String("raft", "", "Raft addresses of all nodes: 1=host:port,2=host:port,...")
-	clientList := flag.String("clients", "", "client (RESP) addresses of all nodes: 1=host:port,...")
+	clientList := flag.String("clients", "", "client (RESP) addresses of all nodes as the nodes reach each other: 1=host:port,...")
+	advertiseList := flag.String("advertise-clients", "", "addresses clients outside the nodes' network use, if different from --clients: 1=host:port,... (any subset)")
 	raftListen := flag.String("raft-listen", "", "Raft listen address (default :<port of this node in --raft>)")
 	clientListen := flag.String("client-listen", "", "client listen address (default :<port of this node in --clients>)")
 	dataDir := flag.String("data-dir", "./node-data", "directory for the Raft log and the LSM engine")
@@ -85,6 +86,10 @@ func main() {
 	if err != nil {
 		log.Fatalf("--clients: %v", err)
 	}
+	advertised, err := cluster.ParseAddrs(*advertiseList)
+	if err != nil {
+		log.Fatalf("--advertise-clients: %v", err)
+	}
 	if len(raftAddrs) == 0 || len(raftAddrs) != len(clientAddrs) {
 		log.Fatal("--raft and --clients must list the same nodes")
 	}
@@ -98,7 +103,7 @@ func main() {
 		ID: raft.NodeID(*id), RaftAddrs: raftAddrs, ClientAddrs: clientAddrs,
 		RaftListen: *raftListen, ClientListen: *clientListen,
 		DataDir: *dataDir, TickInterval: *tick, SnapshotEvery: *snapshotEvery, Join: *join, SplitKeys: *splitKeys,
-		TLS: tlsConfigs, Password: *password,
+		TLS: tlsConfigs, Password: *password, AdvertisedClientAddrs: advertised,
 	})
 	if err != nil {
 		log.Fatalf("start node %d: %v", *id, err)

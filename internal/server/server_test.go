@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"net"
 	"testing"
 	"time"
@@ -310,5 +311,36 @@ func TestAuthWithoutPasswordConfigured(t *testing.T) {
 	got, _, _ := server.auth(protocol.Command{Name: []byte("AUTH"), Args: [][]byte{[]byte("x")}}, nil, true)
 	if want := "-ERR AUTH <password> called without any password configured\r\n"; string(got) != want {
 		t.Fatalf("AUTH = %q, want %q", got, want)
+	}
+}
+
+// recordingAdmin is a store that records CLUSTER ADD arguments.
+type recordingAdmin struct {
+	failingReadStore
+	added []string
+}
+
+func (a *recordingAdmin) AddNode(id uint64, raftAddr, clientAddr, publicAddr string) error {
+	a.added = append(a.added, fmt.Sprint(id, " ", raftAddr, " ", clientAddr, " [", publicAddr, "]"))
+	return nil
+}
+func (a *recordingAdmin) RemoveNode(uint64) error { return nil }
+func (a *recordingAdmin) Members() string         { return "" }
+
+func TestClusterAddTakesAnOptionalPublicAddress(t *testing.T) {
+	admin := &recordingAdmin{}
+	srv := New(admin, Config{})
+	for _, args := range [][]string{{"ADD", "4", "r:7004", "c:6384"}, {"ADD", "5", "r:7005", "c:6385", "lb:16385"}} {
+		cmd := protocol.Command{Name: []byte("CLUSTER")}
+		for _, arg := range args {
+			cmd.Args = append(cmd.Args, []byte(arg))
+		}
+		if got, _ := srv.dispatch(cmd, nil); string(got) != "+OK\r\n" {
+			t.Fatalf("CLUSTER %v = %q", args, got)
+		}
+	}
+	want := []string{"4 r:7004 c:6384 []", "5 r:7005 c:6385 [lb:16385]"}
+	if fmt.Sprint(admin.added) != fmt.Sprint(want) {
+		t.Fatalf("added %q, want %q", admin.added, want)
 	}
 }

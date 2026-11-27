@@ -26,6 +26,9 @@ type Store struct {
 	// clientAddr returns the address clients reach a node at, for
 	// redirects; membership changes update it.
 	clientAddr func(raft.NodeID) (string, bool)
+	// publicAddr returns the address clients outside the nodes' network
+	// reach a node at (nil: clientAddr).
+	publicAddr func(raft.NodeID) (string, bool)
 	timeout    time.Duration
 }
 
@@ -34,23 +37,47 @@ func NewStore(node *raftnode.Node, machine *Machine, clientAddr func(raft.NodeID
 	return &Store{node: node, machine: machine, clientAddr: clientAddr, timeout: DefaultTimeout}
 }
 
-// MemberContext is the Context of a membership change: the new node's Raft
-// and client addresses.
-func MemberContext(raftAddr, clientAddr string) []byte {
-	return []byte(raftAddr + "\n" + clientAddr)
+// SetPublicAddr sets where clients outside the nodes' network reach each
+// node (for their redirects); without it they get the client address.
+func (s *Store) SetPublicAddr(publicAddr func(raft.NodeID) (string, bool)) {
+	s.publicAddr = publicAddr
 }
 
-// ParseMemberContext splits what MemberContext joined.
-func ParseMemberContext(context []byte) (raftAddr, clientAddr string, ok bool) {
-	raftAddr, clientAddr, ok = strings.Cut(string(context), "\n")
-	return raftAddr, clientAddr, ok && raftAddr != "" && clientAddr != ""
+func (s *Store) public(id raft.NodeID) (string, bool) {
+	if s.publicAddr != nil {
+		return s.publicAddr(id)
+	}
+	return s.clientAddr(id)
+}
+
+// MemberContext is the Context of a membership change: the new node's Raft
+// and client addresses.
+func MemberContext(raftAddr, clientAddr, publicAddr string) []byte {
+	context := raftAddr + "\n" + clientAddr
+	if publicAddr != "" {
+		context += "\n" + publicAddr
+	}
+	return []byte(context)
+}
+
+// ParseMemberContext splits what MemberContext joined. publicAddr is empty
+// if none was given.
+func ParseMemberContext(context []byte) (raftAddr, clientAddr, publicAddr string, ok bool) {
+	parts := strings.Split(string(context), "\n")
+	if len(parts) < 2 || len(parts) > 3 || parts[0] == "" || parts[1] == "" {
+		return "", "", "", false
+	}
+	if len(parts) == 3 {
+		publicAddr = parts[2]
+	}
+	return parts[0], parts[1], publicAddr, true
 }
 
 // AddNode adds a node as a learner; the leader promotes it to voter once it
 // has caught up.
-func (s *Store) AddNode(id uint64, raftAddr, clientAddr string) error {
+func (s *Store) AddNode(id uint64, raftAddr, clientAddr, publicAddr string) error {
 	return s.changeMembers(raft.ConfChange{Type: raft.ConfAddLearner, Node: raft.NodeID(id),
-		Context: MemberContext(raftAddr, clientAddr)})
+		Context: MemberContext(raftAddr, clientAddr, publicAddr)})
 }
 
 // RemoveNode removes a node from the group.
@@ -82,7 +109,7 @@ func (s *Store) Members() string {
 		ids  []raft.NodeID
 	}{{"voter", status.Voters}, {"learner", status.Learners}} {
 		for _, id := range group.ids {
-			addr, _ := s.clientAddr(id)
+			addr, _ := s.public(id)
 			role := group.role
 			if id == status.Leader {
 				role = "leader"
@@ -224,7 +251,8 @@ func (s *Store) translate(err error) error {
 	case errors.As(err, &notLeader):
 		if addr, ok := s.clientAddr(notLeader.Leader); ok && notLeader.Leader != raft.None {
 			// redis-cli -c follows MOVED replies to the given address.
-			return clientError("MOVED 0 " + addr)
+			public, _ := s.public(notLeader.Leader)
+			return MovedError(addr, public)
 		}
 		return clientError("TRYAGAIN no leader is known yet, retry shortly")
 	case errors.Is(err, raftnode.ErrProposalDropped), errors.Is(err, raftnode.ErrLeadershipLost):
@@ -242,7 +270,7 @@ func (s *Store) translate(err error) error {
 // Status describes this node for the STATUS command.
 func (s *Store) Status() string {
 	status := s.node.Status()
-	leaderAddr, _ := s.clientAddr(status.Leader)
+	leaderAddr, _ := s.public(status.Leader)
 	return fmt.Sprintf("id:%d\r\nrole:%s\r\nterm:%d\r\nleader:%d\r\nleader_addr:%s\r\n"+
 		"last_index:%d\r\ncommit:%d\r\napplied:%d\r\nmachine_applied:%d\r\n",
 		status.ID, status.State, status.Term, status.Leader, leaderAddr,
@@ -250,6 +278,26 @@ func (s *Store) Status() string {
 }
 
 // clientError is an error whose RESP error line is shown to the client as is.
+// MovedError redirects to a node: internal connections (other nodes) get
+// its internal client address, clients its public one (the same if empty).
+func MovedError(internalAddr, publicAddr string) error {
+	if publicAddr == "" {
+		publicAddr = internalAddr
+	}
+	return movedError{internal: internalAddr, public: publicAddr}
+}
+
+type movedError struct{ internal, public string }
+
+func (e movedError) Error() string { return "MOVED 0 " + e.public }
+func (e movedError) RESP() string  { return e.Error() }
+func (e movedError) RESPFor(internal bool) string {
+	if internal {
+		return "MOVED 0 " + e.internal
+	}
+	return e.Error()
+}
+
 type clientError string
 
 func (e clientError) Error() string { return string(e) }

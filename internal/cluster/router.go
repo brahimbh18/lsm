@@ -86,7 +86,8 @@ func (r router) redirect(descriptor shard.Descriptor) error {
 	rand.Shuffle(len(candidates), func(i, j int) { candidates[i], candidates[j] = candidates[j], candidates[i] })
 	for _, id := range candidates {
 		if addr, ok := r.n.addrs.clientAddr(id); ok {
-			return respError("MOVED 0 " + addr)
+			public, _ := r.n.addrs.publicAddr(id)
+			return kv.MovedError(addr, public)
 		}
 	}
 	return respError(fmt.Sprintf("TRYAGAIN no known address for a replica of shard %d", descriptor.ID))
@@ -96,7 +97,7 @@ func (r router) redirect(descriptor shard.Descriptor) error {
 // it hosts.
 func (r router) Status() string {
 	meta := r.n.meta.node.Status()
-	leaderAddr, _ := r.n.addrs.clientAddr(meta.Leader)
+	leaderAddr, _ := r.n.addrs.publicAddr(meta.Leader)
 	var out strings.Builder
 	fmt.Fprintf(&out, "id:%d\r\nrole:%s\r\nterm:%d\r\nleader:%d\r\nleader_addr:%s\r\n",
 		meta.ID, meta.State, meta.Term, meta.Leader, leaderAddr)
@@ -123,8 +124,8 @@ func (r router) Shards() string {
 
 // Node membership (CLUSTER ADD/REMOVE/MEMBERS) is membership of the meta
 // group: every node is a replica of it.
-func (r router) AddNode(id uint64, raftAddr, clientAddr string) error {
-	return r.n.meta.store.AddNode(id, raftAddr, clientAddr)
+func (r router) AddNode(id uint64, raftAddr, clientAddr, publicAddr string) error {
+	return r.n.meta.store.AddNode(id, raftAddr, clientAddr, publicAddr)
 }
 
 func (r router) RemoveNode(id uint64) error {

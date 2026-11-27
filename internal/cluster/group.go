@@ -75,8 +75,9 @@ func (n *Node) openGroup(id uint64, bootstrap []raft.NodeID, onConf func(raft.Co
 		machine.Close()
 		return nil, err
 	}
-	return &group{id: id, dir: dir, node: node, machine: machine,
-		store: kv.NewStore(node, machine, n.addrs.clientAddr)}, nil
+	store := kv.NewStore(node, machine, n.addrs.clientAddr)
+	store.SetPublicAddr(n.addrs.publicAddr)
+	return &group{id: id, dir: dir, node: node, machine: machine, store: store}, nil
 }
 
 // kvOptions are the engine options of every group's state machine.

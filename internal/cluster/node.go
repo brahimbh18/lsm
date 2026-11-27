@@ -45,9 +45,16 @@ type Config struct {
 	// RaftAddrs maps every node (including this one) to the address other
 	// nodes reach its Raft transport at.
 	RaftAddrs map[raft.NodeID]string
-	// ClientAddrs maps every node to the address clients reach it at; used
-	// for MOVED redirects to the leader.
+	// ClientAddrs maps every node to the address of its client port as
+	// reachable from the other nodes (they send each other admin requests
+	// there). Clients are redirected to it too, unless AdvertisedClientAddrs
+	// lists the node.
 	ClientAddrs map[raft.NodeID]string
+	// AdvertisedClientAddrs optionally maps nodes to the address clients
+	// outside the nodes' network reach them at (a load balancer, a NodePort,
+	// a port-forward). Clients are redirected there; nodes keep using
+	// ClientAddrs among themselves.
+	AdvertisedClientAddrs map[raft.NodeID]string
 	// RaftListen and ClientListen are where this node listens. Empty means
 	// ":<port>" taken from this node's entry in RaftAddrs / ClientAddrs.
 	RaftListen   string
@@ -142,6 +149,7 @@ func Start(config Config) (n *Node, err error) {
 		n.peers.TLS = config.TLS.Dial
 	}
 	n.peers.Password = config.Password
+	n.peers.Internal = true
 	// Failed starts release what they opened. The node is captured here:
 	// "return nil, err" sets the named result n to nil before this runs.
 	created := n
@@ -150,7 +158,7 @@ func Start(config Config) (n *Node, err error) {
 			created.close()
 		}
 	}()
-	n.addrs = newAddressBook(config.RaftAddrs, config.ClientAddrs)
+	n.addrs = newAddressBook(config.RaftAddrs, config.ClientAddrs, config.AdvertisedClientAddrs)
 
 	peers := make(map[raft.NodeID]string)
 	for id, addr := range config.RaftAddrs {
@@ -185,8 +193,8 @@ func Start(config Config) (n *Node, err error) {
 		return nil, err
 	}
 	for id, context := range stored {
-		if raftAddr, clientAddr, ok := kv.ParseMemberContext(context); ok {
-			n.addrs.set(id, raftAddr, clientAddr)
+		if raftAddr, clientAddr, publicAddr, ok := kv.ParseMemberContext(context); ok {
+			n.addrs.set(id, raftAddr, clientAddr, publicAddr)
 			if id != config.ID {
 				n.transport.SetPeer(id, raftAddr)
 			}
@@ -224,8 +232,8 @@ func (n *Node) onMetaConfChange(change raft.ConfChange, committed bool) {
 	case change.Type != raft.ConfRemove:
 		// Reachable as soon as the change is in the log: the leader
 		// replicates to a new learner before the change commits.
-		if raftAddr, clientAddr, ok := kv.ParseMemberContext(change.Context); ok {
-			n.addrs.set(change.Node, raftAddr, clientAddr)
+		if raftAddr, clientAddr, publicAddr, ok := kv.ParseMemberContext(change.Context); ok {
+			n.addrs.set(change.Node, raftAddr, clientAddr, publicAddr)
 			if change.Node != n.config.ID {
 				n.transport.SetPeer(change.Node, raftAddr)
 			}
@@ -368,16 +376,26 @@ type addressBook struct {
 	mu      sync.RWMutex
 	raft    map[raft.NodeID]string
 	clients map[raft.NodeID]string
+	public  map[raft.NodeID]string // advertised to clients; missing: clients
 }
 
-func newAddressBook(raftAddrs, clientAddrs map[raft.NodeID]string) *addressBook {
-	return &addressBook{raft: maps.Clone(raftAddrs), clients: maps.Clone(clientAddrs)}
+func newAddressBook(raftAddrs, clientAddrs, publicAddrs map[raft.NodeID]string) *addressBook {
+	public := maps.Clone(publicAddrs)
+	if public == nil {
+		public = map[raft.NodeID]string{}
+	}
+	return &addressBook{raft: maps.Clone(raftAddrs), clients: maps.Clone(clientAddrs), public: public}
 }
 
-func (b *addressBook) set(id raft.NodeID, raftAddr, clientAddr string) {
+// set records a node's addresses. An empty publicAddr keeps a configured
+// one (the flags win over a CLUSTER ADD that gave none).
+func (b *addressBook) set(id raft.NodeID, raftAddr, clientAddr, publicAddr string) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	b.raft[id], b.clients[id] = raftAddr, clientAddr
+	if publicAddr != "" {
+		b.public[id] = publicAddr
+	}
 }
 
 func (b *addressBook) remove(id raft.NodeID) {
@@ -385,6 +403,18 @@ func (b *addressBook) remove(id raft.NodeID) {
 	defer b.mu.Unlock()
 	delete(b.raft, id)
 	delete(b.clients, id)
+	delete(b.public, id)
+}
+
+// publicAddr returns where clients outside the nodes' network reach a node.
+func (b *addressBook) publicAddr(id raft.NodeID) (string, bool) {
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	if addr, ok := b.public[id]; ok {
+		return addr, true
+	}
+	addr, ok := b.clients[id]
+	return addr, ok
 }
 
 func (b *addressBook) clientAddr(id raft.NodeID) (string, bool) {
