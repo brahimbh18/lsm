@@ -165,6 +165,12 @@ type Status struct {
 	Applied   uint64
 	// SnapshotIndex is where the log starts: entries up to it are compacted.
 	SnapshotIndex uint64
+	// QuorumActive, on a leader, reports whether a majority of voters
+	// answered it during the last election timeout. A leader cut off from
+	// the majority keeps leading (it learns of a newer term only when it
+	// hears from the others again), so this is how to tell it apart.
+	// Always false on other nodes.
+	QuorumActive bool
 }
 
 // Raft is one node's Raft state machine.
@@ -235,6 +241,11 @@ type Raft struct {
 	electionTimeout int
 	// heartbeatElapsed counts ticks since the leader's last heartbeat.
 	heartbeatElapsed int
+	// On a leader: the voters that answered since quorumElapsed was last
+	// reset, and whether a majority did in the previous period (Status).
+	heard         map[NodeID]bool
+	quorumElapsed int
+	quorumActive  bool
 
 	// msgs is the outbox, handed out by Ready.
 	msgs []Message
@@ -361,7 +372,8 @@ func (r *Raft) Compact(index uint64) (Snapshot, error) {
 func (r *Raft) Status() Status {
 	return Status{ID: r.id, State: r.state, Term: r.term, Leader: r.leader,
 		Voters: slices.Clone(r.voters), Learners: slices.Clone(r.learners),
-		LastIndex: r.lastIndex(), Commit: r.commit, Applied: r.applied, SnapshotIndex: r.snapIndex}
+		LastIndex: r.lastIndex(), Commit: r.commit, Applied: r.applied, SnapshotIndex: r.snapIndex,
+		QuorumActive: r.state == Leader && r.quorumActive}
 }
 
 // HasReady reports whether Ready would return any work.
@@ -521,6 +533,18 @@ func (r *Raft) Tick() {
 			r.heartbeatElapsed = 0
 			r.broadcastAppend()
 		}
+		r.quorumElapsed++
+		if r.quorumElapsed >= r.electionTick {
+			r.quorumElapsed = 0
+			answered := 0
+			for _, voter := range r.voters {
+				if voter == r.id || r.heard[voter] {
+					answered++
+				}
+			}
+			r.quorumActive = answered >= r.quorum()
+			r.heard = map[NodeID]bool{}
+		}
 		return
 	}
 	// A follower that hears nothing from a leader, or a candidate whose
@@ -576,6 +600,9 @@ func (r *Raft) Step(m Message) error {
 	}
 
 	// From here on, m.Term == r.term.
+	if r.state == Leader && m.Type == MsgAppendEntriesResponse {
+		r.heard[m.From] = true
+	}
 	switch m.Type {
 	case MsgRequestVote:
 		r.handleRequestVote(m)
@@ -944,6 +971,8 @@ func (r *Raft) becomeLeader() {
 	r.leader = r.id
 	r.votes = nil
 	r.heartbeatElapsed = 0
+	// A majority just voted for us.
+	r.heard, r.quorumElapsed, r.quorumActive = map[NodeID]bool{}, 0, true
 	// Start optimistic: assume every follower's log matches ours, and let
 	// rejections move next back until it finds the real match point.
 	r.next = make(map[NodeID]uint64)

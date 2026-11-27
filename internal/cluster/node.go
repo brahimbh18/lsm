@@ -436,3 +436,30 @@ func (b *addressBook) raftAddrs() map[raft.NodeID]string {
 func (n *Node) newClient(seeds ...string) *client.Client {
 	return n.peers.WithSeeds(seeds...)
 }
+
+// Ready reports whether the node can serve clients, with the reason if
+// not: it is a member of the cluster (not a joining node waiting for
+// CLUSTER ADD), its meta group knows a leader that has a majority (so it
+// is not cut off from the others), and the shard map exists. Meant for readiness probes:
+// it does not check every shard, since a shard without a leader affects
+// all nodes alike.
+func (n *Node) Ready() (bool, string) {
+	meta := n.meta.node.Status()
+	switch {
+	case !slices.Contains(meta.Voters, n.config.ID) && !slices.Contains(meta.Learners, n.config.ID):
+		return false, "not a member of the cluster (waiting for CLUSTER ADD?)"
+	case meta.Leader == raft.None:
+		return false, "no meta group leader known (election running, or cut off from the majority)"
+	case meta.State == raft.Leader && !meta.QuorumActive:
+		// A leader cut off from the majority goes on believing it leads.
+		return false, "meta group leader without a majority (cut off from the other nodes)"
+	}
+	m, err := n.shardMap()
+	if err != nil {
+		return false, "shard map unreadable: " + err.Error()
+	}
+	if len(m.Shards) == 0 {
+		return false, "no shard map yet"
+	}
+	return true, "ok"
+}

@@ -33,8 +33,11 @@
 package main
 
 import (
+	"errors"
 	"flag"
 	"log"
+	"net"
+	"net/http"
 	"os"
 	"os/signal"
 	"syscall"
@@ -61,6 +64,7 @@ func main() {
 	tlsCert := flag.String("tls-cert", "", "this node's certificate (PEM)")
 	tlsKey := flag.String("tls-key", "", "this node's private key (PEM)")
 	password := flag.String("requirepass", "", "password clients must give with AUTH (default: $LSM_PASSWORD)")
+	healthListen := flag.String("health-listen", "", "serve HTTP /livez and /readyz probes on this address (for example :8080)")
 	if err := applyEnv(flag.CommandLine, os.Getenv); err != nil {
 		log.Fatal(err)
 	}
@@ -99,6 +103,15 @@ func main() {
 		}
 	}
 
+	// Open the probe port before starting the node, so a busy port fails
+	// the start instead of a running node.
+	var healthListener net.Listener
+	if *healthListen != "" {
+		if healthListener, err = net.Listen("tcp", *healthListen); err != nil {
+			log.Fatalf("--health-listen: %v", err)
+		}
+	}
+
 	node, err := cluster.Start(cluster.Config{
 		ID: raft.NodeID(*id), RaftAddrs: raftAddrs, ClientAddrs: clientAddrs,
 		RaftListen: *raftListen, ClientListen: *clientListen,
@@ -110,6 +123,16 @@ func main() {
 	}
 	log.Printf("node %d: clients on %s, raft on %s, data in %s (%d-node cluster, tls %v, password %v)",
 		*id, node.ClientAddr(), raftAddrs[raft.NodeID(*id)], *dataDir, len(raftAddrs), tlsConfigs != nil, *password != "")
+
+	if healthListener != nil {
+		health := &http.Server{Handler: healthHandler(node.Ready), ReadHeaderTimeout: 5 * time.Second}
+		go func() {
+			if err := health.Serve(healthListener); err != nil && !errors.Is(err, http.ErrServerClosed) {
+				log.Printf("health endpoint: %v", err)
+			}
+		}()
+		defer health.Close()
+	}
 
 	signals := make(chan os.Signal, 1)
 	signal.Notify(signals, os.Interrupt, syscall.SIGTERM)

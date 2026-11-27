@@ -100,9 +100,13 @@ func TestNewNodeGetsReplicasAndRemovedNodeLosesThem(t *testing.T) {
 		t.Fatal(err)
 	}
 	c.nodes[4] = node
+	if ready, _ := node.Ready(); ready {
+		t.Fatal("a joining node reports ready before CLUSTER ADD")
+	}
 	if reply := doFollowingRedirects(t, c.clientAddrs[1], "CLUSTER", "ADD", "4", c.raftAddrs[4], c.clientAddrs[4]); reply != "+OK" {
 		t.Fatalf("CLUSTER ADD = %q", reply)
 	}
+	waitReady(t, node, true, 10*time.Second)
 	load := c.waitPlacement([]raft.NodeID{1, 2, 3, 4}, 3, 60*time.Second)
 	if load[4] == 0 {
 		t.Fatalf("node 4 got no replicas: load %v", load)
